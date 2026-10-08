@@ -10,7 +10,7 @@ from tqdm import tqdm
 
 from config import Config
 from dataset import Corpus
-from model import Diffuser
+from model import CharLM, Diffuser
 
 
 def edit_distance(a, b) -> int:
@@ -38,14 +38,28 @@ def format_metric(value) -> str:
 
 
 class Trainer:
-    def __init__(self, config: Config, model: Diffuser, corpus: Corpus):
-        self.config, self.model, self.corpus = config, model, corpus
+    def __init__(
+        self, config: Config, model: Diffuser, teacher: CharLM, corpus: Corpus
+    ):
+        self.config, self.model, self.teacher, self.corpus = (
+            config,
+            model,
+            teacher,
+            corpus,
+        )
         random.seed(config.seed)
         torch.manual_seed(config.seed)
 
         self.steps_per_epoch = math.ceil(len(corpus.train_tokens) / config.batch_size)
-        self.ae_steps = self.steps_per_epoch * config.ae_epochs
-        self.prior_steps = self.steps_per_epoch * config.prior_epochs
+        self.teacher_steps, self.cluster_steps, self.ae_steps, self.prior_steps = (
+            self.steps_per_epoch * epochs
+            for epochs in (
+                config.teacher_epochs,
+                config.cluster_epochs,
+                config.ae_epochs,
+                config.prior_epochs,
+            )
+        )
 
     def schedule(self, total_steps):
         return lambda step: (
@@ -82,19 +96,43 @@ class Trainer:
             enabled=self.config.use_amp,
         )
 
-    def run_phase(self, name, compute_loss, params, total_steps, lr, on_step=None):
-        optimizer = AdamW(
-            [
-                {
-                    "params": [p for p in params if p.ndim >= 2],
-                    "weight_decay": self.config.weight_decay,
-                },
-                {"params": [p for p in params if p.ndim < 2], "weight_decay": 0.0},
-            ],
-            lr=lr,
-            betas=self.config.betas,
+    def run_phase(
+        self,
+        name,
+        compute_loss,
+        params,
+        total_steps,
+        lr,
+        on_step=None,
+        ramped=frozenset(),
+        ramp=0.0,
+    ):
+        schedule = self.schedule(total_steps)
+        ramped_schedule = lambda step: (
+            schedule(step) * min(1.0, step / max(ramp * total_steps, 1))
         )
-        scheduler = LambdaLR(optimizer, self.schedule(total_steps))
+        groups = [
+            (
+                {
+                    "params": selected,
+                    "weight_decay": self.config.weight_decay if decay else 0.0,
+                },
+                ramped_schedule if slow else schedule,
+            )
+            for decay in (True, False)
+            for slow in (False, True)
+            if (
+                selected := [
+                    p
+                    for p in params
+                    if (p.ndim >= 2) == decay and (id(p) in ramped) == slow
+                ]
+            )
+        ]
+        optimizer = AdamW(
+            [group for group, _ in groups], lr=lr, betas=self.config.betas
+        )
+        scheduler = LambdaLR(optimizer, [factor for _, factor in groups])
 
         self.model.train()
         bar = tqdm(
@@ -144,7 +182,7 @@ class Trainer:
     def alignment_report(self, n=64) -> dict:
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
-        reconstruction = self.model.readout(self.model.encode(input_ids)[0])
+        reconstruction = self.model.readout(*self.model.latents(input_ids))
         self.model.train()
         return {
             name: measure / (n * self.model.max_len)
@@ -183,13 +221,13 @@ class Trainer:
         prefix_lengths = [len(self.model.strip(row)) for row in context_ids.tolist()]
         sources = [
             ("original", [self.model.strip(row) for row in target_ids.tolist()]),
-            ("reconstructed", self.model.readout(self.model.encode(target_ids)[0])),
+            ("reconstructed", self.model.readout(*self.model.latents(target_ids))),
         ] + (
             [
                 (
                     "generated",
                     self.model.readout(
-                        self.model.continue_slots(
+                        *self.model.continue_slots(
                             context_ids, self.config.sampler_steps, self.config.guidance
                         )
                     ),
@@ -218,21 +256,24 @@ class Trainer:
         real, generated = (
             torch.cat(
                 [
-                    collect(
-                        self.corpus.val_tokens[start : start + self.config.batch_size]
-                    )
-                    for start in tqdm(
-                        range(0, n, self.config.batch_size),
-                        desc=description,
-                        leave=False,
+                    latents[mask]
+                    for latents, mask in (
+                        collect(
+                            self.corpus.val_tokens[
+                                start : start + self.config.batch_size
+                            ]
+                        )
+                        for start in tqdm(
+                            range(0, n, self.config.batch_size),
+                            desc=description,
+                            leave=False,
+                        )
                     )
                 ]
-            )[:n]
+            )
             for collect, description in (
                 (
-                    lambda batch: self.model.encode(self.model._prepare_batch(batch))[
-                        0
-                    ],
+                    lambda batch: self.model.latents(self.model._prepare_batch(batch)),
                     "Encoding",
                 ),
                 (
@@ -245,31 +286,29 @@ class Trainer:
                 ),
             )
         )
-        centered = real.flatten(1) - real.flatten(1).mean(dim=0, keepdim=True)
-        similarity = torch.nn.functional.normalize(centered, dim=-1)
-        similarity = similarity @ similarity.T
-        singular = torch.pca_lowrank(centered, q=min(centered.shape) - 1)[1]
+        centered = real - real.mean(dim=0, keepdim=True)
+        direction = torch.nn.functional.normalize(centered, dim=-1).sum(dim=0)
+        singular = torch.linalg.svdvals(centered)
         explained = (singular**2 / (singular**2).sum()).cumsum(0)
         self.model.train()
 
         return {
             "real_std": real.std(dim=0).mean().item(),
             "generated_std": generated.std(dim=0).mean().item(),
-            "slot_std": [round(s, 3) for s in real.std(dim=0).mean(dim=-1).tolist()],
+            "concepts": len(real) / n,
+            "generated_concepts": len(generated) / n,
             "dims_for_99pct": int((explained >= 0.99).nonzero()[0]) + 1,
-            "achievable_rank": centered.shape[0] - 1,
-            "mean_cosine": similarity[
-                ~torch.eye(len(similarity), dtype=torch.bool, device=similarity.device)
-            ]
-            .mean()
-            .item(),
+            "latent_dim": real.shape[1],
+            "mean_cosine": (
+                (direction @ direction - len(real)) / (len(real) * (len(real) - 1))
+            ).item(),
         }
 
     def preview_reconstructions(self, n=2, label=""):
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
         with torch.no_grad():
-            reconstruction = self.model.readout(self.model.encode(input_ids)[0])
+            reconstruction = self.model.readout(*self.model.latents(input_ids))
         self.model.train()
         for original, predicted in zip(input_ids.tolist(), reconstruction):
             print(f"[{label}] orig:  {self.corpus.decode_text(original)!r}")
@@ -280,7 +319,7 @@ class Trainer:
         self.model.eval()
         with torch.no_grad():
             windows = self.model.readout(
-                self.model.continue_slots(
+                *self.model.continue_slots(
                     self.model._prepare_batch(
                         [t[:keep] for t in self.corpus.val_tokens[:n]], add_eos=False
                     ),
@@ -294,6 +333,117 @@ class Trainer:
             print(f"[{label}] copy:  {self.corpus.decode_text(ids[:keep])!r}")
             print(f"[{label}] new:   {self.corpus.decode_text(ids[keep:])!r}")
 
+    def print_groups(self, label, input_ids, groups):
+        for ids, labels in zip(input_ids.tolist(), groups.tolist()):
+            members = [
+                (token, group)
+                for token, group in zip(ids, labels)
+                if token != self.model.pad_id
+            ]
+            print(
+                f"[{label}] "
+                + "|".join(
+                    self.corpus.decode_text(
+                        [token for token, other in members if other == group]
+                    )
+                    for group in dict.fromkeys(group for _, group in members)
+                )
+            )
+
+    @torch.no_grad()
+    def preview_patches(self, n=2):
+        input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
+        self.print_groups("patches", input_ids, self.teacher.patches(input_ids))
+
+    @torch.no_grad()
+    def preview_concepts(self, n=2, label="concepts"):
+        self.model.eval()
+        input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
+        self.print_groups(label, input_ids, self.model.concept_index(input_ids))
+        self.model.train()
+
+    def teacher_loss(self, token_lists):
+        return self.teacher.compute_loss(self.model._prepare_batch(token_lists))
+
+    def cluster_loss(self, token_lists):
+        input_ids = self.model._prepare_batch(token_lists)
+        return self.model.compute_cluster_loss(
+            input_ids, self.teacher.patches(input_ids)
+        )
+
+    def train_teacher(self):
+        if os.path.exists(self.config.teacher_checkpoint):
+            print(
+                f"loading {self.config.teacher_checkpoint} "
+                "(delete it to retrain the teacher)"
+            )
+            self.teacher.load_state_dict(
+                torch.load(
+                    self.config.teacher_checkpoint, map_location=self.config.device
+                )
+            )
+        else:
+            self.run_phase(
+                "Teacher",
+                lambda batch: self.teacher_loss(self.model.random_crops(batch)),
+                list(self.teacher.parameters()),
+                self.teacher_steps,
+                self.config.teacher_lr,
+            )
+            torch.save(self.teacher.state_dict(), self.config.teacher_checkpoint)
+
+        self.teacher.fit_threshold(
+            (
+                self.model._prepare_batch(
+                    self.corpus.train_tokens[start : start + self.config.batch_size]
+                )
+                for start in range(
+                    0, min(8192, len(self.corpus.train_tokens)), self.config.batch_size
+                )
+            ),
+            self.config.patch_size,
+        )
+        print(f"Teacher val loss: {self.validate(self.teacher_loss):.4f}")
+        print(f"entropy threshold: {self.teacher.entropy_threshold:.4f}")
+        self.preview_patches()
+
+    def pretrain_clusters(self):
+        if os.path.exists(self.config.cluster_checkpoint):
+            print(
+                f"loading {self.config.cluster_checkpoint} "
+                "(delete it to redo cluster pretraining)"
+            )
+            self.model.load_state_dict(
+                torch.load(
+                    self.config.cluster_checkpoint, map_location=self.config.device
+                ),
+                strict=False,
+            )
+        else:
+            self.train_teacher()
+            for name in ("embed_tokens", "pos_embed"):
+                getattr(self.model, name).load_state_dict(
+                    getattr(self.teacher, name).state_dict()
+                )
+            self.run_phase(
+                "Clusters",
+                lambda batch: self.cluster_loss(self.model.random_crops(batch)),
+                self.model.phase_parameters("clusters"),
+                self.cluster_steps,
+                self.config.cluster_lr,
+            )
+            cluster_ids = {id(p) for p in self.model.phase_parameters("clusters")}
+            torch.save(
+                {
+                    name: p.detach()
+                    for name, p in self.model.named_parameters()
+                    if id(p) in cluster_ids
+                },
+                self.config.cluster_checkpoint,
+            )
+            print(f"Cluster val loss: {self.validate(self.cluster_loss):.4f}")
+            self.preview_concepts(label="after cluster pretraining")
+
     def train_autoencoder(self):
         if os.path.exists(self.config.ae_checkpoint):
             print(
@@ -305,6 +455,7 @@ class Trainer:
                 strict=False,
             )
         else:
+            self.pretrain_clusters()
             self.run_phase(
                 "AE",
                 lambda batch: self.model.compute_ae_loss(
@@ -314,6 +465,8 @@ class Trainer:
                 self.ae_steps,
                 self.config.ae_lr,
                 on_step=self.anneal,
+                ramped={id(p) for p in self.model.phase_parameters("clusters")},
+                ramp=self.config.cluster_ramp,
             )
             self.model.fit_latent_stats(
                 self.corpus.train_tokens, self.config.batch_size
@@ -326,6 +479,7 @@ class Trainer:
         )
         print(f"word rate: {self.word_rates(sampled=False)}")
         print(f"alignment: {self.alignment_report()}")
+        self.preview_concepts(label="after AE phase")
         self.preview_reconstructions(label="after AE phase")
 
     def train_prior(self):

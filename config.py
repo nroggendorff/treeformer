@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -13,13 +13,14 @@ class Config:
 
     dim: int = 256
     num_heads: int = 8
-    num_blocks: int = 8
-    num_cluster_blocks: int = 4
-    num_fine_blocks: int = 8
+    num_cluster_blocks: int = 8
+    num_decoder_blocks: int = 12
     num_prior_blocks: int = 20
+    num_teacher_blocks: int = 8
     prior_dim: int = 384
     latent_dim: int = 64
-    level_lens: list[int] = field(default_factory=lambda: [128, 32, 8])
+    max_len: int = 128
+    max_concepts: int = 64
     decode_len: int = 192
     alignment: str = "fixed"
     ordering_tau: float | None = None
@@ -27,9 +28,14 @@ class Config:
 
     seed: int = 0
     batch_size: int = 32
+    teacher_epochs: int = 8
+    cluster_epochs: int = 4
     ae_epochs: int = 24
     prior_epochs: int = 24
     warmup_steps: int = 500
+    teacher_lr: float = 6e-4
+    cluster_lr: float = 6e-4
+    cluster_ramp: float = 0.3
     ae_lr: float = 6e-4
     prior_lr: float = 3e-4
     weight_decay: float = 1e-2
@@ -45,10 +51,17 @@ class Config:
     ctc_warmup: float = 0.15
     context_dropout: float = 0.1
 
+    patch_size: float = 4.0
+    cluster_metric: str = "cosine"
+    cluster_threshold: float = 0.5
+    cluster_temperature: float = 0.1
+
     sampler_steps: int = 24
     guidance: float = 1.5
     temperature: float = 0.0
 
+    teacher_checkpoint: str = "teacher.pt"
+    cluster_checkpoint: str = "clusters.pt"
     ae_checkpoint: str = "ae.pt"
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     autocast_dtype: torch.dtype = torch.bfloat16
@@ -58,12 +71,8 @@ class Config:
         return self.dim * 4
 
     @property
-    def max_len(self) -> int:
-        return self.level_lens[0]
-
-    @property
     def decoder_len(self) -> int:
-        return self.decode_len if self.alignment == "ctc" else self.level_lens[0]
+        return self.decode_len if self.alignment == "ctc" else self.max_len
 
     @property
     def use_amp(self) -> bool:
