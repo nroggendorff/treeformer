@@ -706,7 +706,9 @@ class Diffuser(nn.Module):
             * mask
         ).sum(dim=1)
 
-    def grouping_loss(self, e, index, input_ids) -> tuple[torch.Tensor, float]:
+    def grouping_loss(
+        self, e, index, input_ids, distance
+    ) -> tuple[torch.Tensor, float]:
         real = input_ids != self.pad_id
         positions = torch.arange(real.shape[1], device=real.device)
         lengths = real.sum(dim=1, keepdim=True)
@@ -754,17 +756,30 @@ class Diffuser(nn.Module):
         valid = (lengths.squeeze(1) > 1) & (
             apart.masked_fill(~real, -1).amax(dim=1) < self.max_concepts
         )
-        bridge = (
-            self.distance(e)
-            .masked_fill(~(a.unsqueeze(2) & b.unsqueeze(1)), math.inf)
-            .amin(dim=(1, 2))
-        )
+        bridge = distance.masked_fill(
+            ~(a.unsqueeze(2) & b.unsqueeze(1)), math.inf
+        ).amin(dim=(1, 2))
         return (
             F.binary_cross_entropy_with_logits(
                 ((self.cluster_threshold - bridge) / self.cluster_temperature)[valid],
                 link[valid].float(),
             ),
             (link != split.squeeze(1))[valid].float().mean().item(),
+        )
+
+    @torch.no_grad()
+    def separation(self, distance, index, real) -> tuple[float, float]:
+        pairs = real.unsqueeze(2) & real.unsqueeze(1)
+        together = index.unsqueeze(2) == index.unsqueeze(1)
+        within = (
+            pairs
+            & together
+            & ~torch.eye(real.shape[1], dtype=torch.bool, device=real.device)
+        )
+        closest = distance.masked_fill(~pairs | together, math.inf).amin(dim=(1, 2))
+        return (
+            (distance[within].sum() / within.sum().clamp_min(1)).item(),
+            closest[closest.isfinite()].mean().nan_to_num().item(),
         )
 
     def strip(self, ids):
@@ -800,11 +815,13 @@ class Diffuser(nn.Module):
         e, real = self.embed_clusters(input_ids), input_ids != self.pad_id
         index = self.assign(e, real)
         mu, logvar, mask, spans = self.summarize(e, index, real)
+        distance = self.distance(e)
         grouping, regroup = (
-            self.grouping_loss(e, index, input_ids)
+            self.grouping_loss(e, index, input_ids, distance)
             if self.training and self.grouping_weight > 0
             else (mu.new_zeros(()), 0.0)
         )
+        within, between = self.separation(distance, index, real)
 
         z = reparameterize(mu, logvar) if self.training else mu
         if self.training and self.decoder_noise > 0:
@@ -825,6 +842,8 @@ class Diffuser(nn.Module):
         ) * concepts / self.max_len, {
             "ce": ce.item(),
             "regroup": regroup,
+            "within": within,
+            "between": between,
             "kl": (kl.sum() * concepts).item(),
             "span": (span_logits.argmax(dim=-1) + 1 == spans[mask])
             .float()

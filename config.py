@@ -56,6 +56,7 @@ class Config:
     cluster_threshold: float = 0.5
     cluster_temperature: float = 0.1
     grouping_weight: float = 1.0
+    cluster_lr_scale: float = 0.25
 
     sampler_steps: int = 24
     guidance: float = 1.5

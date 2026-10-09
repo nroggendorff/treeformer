@@ -107,11 +107,19 @@ class Trainer:
         ramped=frozenset(),
         ramp=0.0,
         delay=0.0,
+        ramp_scale=1.0,
+        keep_best=None,
+        keep_after=0.0,
     ):
         schedule = self.schedule(total_steps)
-        ramped_schedule = lambda step: schedule(step) * min(
-            1.0, max(0.0, step - delay * total_steps) / max(ramp * total_steps, 1)
+        ramped_schedule = lambda step: (
+            schedule(step)
+            * ramp_scale
+            * min(
+                1.0, max(0.0, step - delay * total_steps) / max(ramp * total_steps, 1)
+            )
         )
+        best = math.inf, None
         groups = [
             (
                 {
@@ -153,6 +161,22 @@ class Trainer:
             optimizer.step()
             scheduler.step()
             bar.set_postfix({k: format_metric(v) for k, v in metrics.items()})
+            if (
+                keep_best is not None
+                and (step + 1) % self.steps_per_epoch == 0
+                and step >= keep_after * total_steps
+            ):
+                score = keep_best()
+                bar.write(f"{name} step {step + 1}: val {score:.4f}")
+                if score < best[0]:
+                    best = score, {
+                        k: v.detach().clone()
+                        for k, v in self.model.state_dict().items()
+                    }
+
+        if best[1] is not None:
+            self.model.load_state_dict(best[1])
+            print(f"keeping {name} state with val {best[0]:.4f}")
 
     def anneal(self, step, total):
         self.model.grouping_weight = (
@@ -473,6 +497,9 @@ class Trainer:
                 ramped={id(p) for p in self.model.phase_parameters("clusters")},
                 ramp=self.config.cluster_ramp,
                 delay=self.config.cluster_freeze,
+                ramp_scale=self.config.cluster_lr_scale,
+                keep_best=lambda: self.validate(self.model.compute_ae_loss),
+                keep_after=max(self.config.kl_warmup, self.config.cluster_freeze),
             )
             self.model.fit_latent_stats(
                 self.corpus.train_tokens, self.config.batch_size
