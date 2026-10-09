@@ -106,10 +106,11 @@ class Trainer:
         on_step=None,
         ramped=frozenset(),
         ramp=0.0,
+        delay=0.0,
     ):
         schedule = self.schedule(total_steps)
-        ramped_schedule = lambda step: (
-            schedule(step) * min(1.0, step / max(ramp * total_steps, 1))
+        ramped_schedule = lambda step: schedule(step) * min(
+            1.0, max(0.0, step - delay * total_steps) / max(ramp * total_steps, 1)
         )
         groups = [
             (
@@ -154,6 +155,11 @@ class Trainer:
             bar.set_postfix({k: format_metric(v) for k, v in metrics.items()})
 
     def anneal(self, step, total):
+        self.model.grouping_weight = (
+            self.config.grouping_weight
+            if step >= self.config.cluster_freeze * total
+            else 0.0
+        )
         self.model.ctc_weight = min(1.0, step / (self.config.ctc_warmup * total))
         self.model.kl_weight = self.config.kl_weight * min(
             1.0, step / (self.config.kl_warmup * total)
@@ -182,34 +188,33 @@ class Trainer:
     def alignment_report(self, n=64) -> dict:
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
-        reconstruction = self.model.readout(*self.model.latents(input_ids))
-        self.model.train()
-        return {
-            name: measure / (n * self.model.max_len)
+        mu, _, mask, spans = self.model.encode(input_ids)
+        originals = [self.model.strip(row) for row in input_ids.tolist()]
+        report = {
+            f"{prefix}{name}": sum(
+                measure(original, predicted)
+                for original, predicted in zip(originals, reconstruction)
+            )
+            / max(sum(map(len, originals)), 1)
+            for prefix, reconstruction in (
+                ("", self.model.readout(mu, mask)),
+                ("forced_", self.model.readout(mu, mask, spans)),
+            )
             for name, measure in (
                 (
                     "hamming",
-                    sum(
-                        sum(
-                            x != y
-                            for x, y in itertools.zip_longest(original, predicted)
-                        )
-                        for original, predicted in zip(
-                            input_ids.tolist(), reconstruction
-                        )
-                    ),
+                    lambda a, b: sum(x != y for x, y in itertools.zip_longest(a, b)),
                 ),
-                (
-                    "edit",
-                    sum(
-                        edit_distance(original, predicted)
-                        for original, predicted in zip(
-                            input_ids.tolist(), reconstruction
-                        )
-                    ),
-                ),
+                ("edit", edit_distance),
             )
+        } | {
+            "span": (self.model.predict_spans(mu, mask) == spans)[mask]
+            .float()
+            .mean()
+            .item()
         }
+        self.model.train()
+        return report
 
     @torch.no_grad()
     def word_rates(self, n=256, sampled=True) -> dict:
@@ -467,6 +472,7 @@ class Trainer:
                 on_step=self.anneal,
                 ramped={id(p) for p in self.model.phase_parameters("clusters")},
                 ramp=self.config.cluster_ramp,
+                delay=self.config.cluster_freeze,
             )
             self.model.fit_latent_stats(
                 self.corpus.train_tokens, self.config.batch_size

@@ -23,7 +23,6 @@ class Config:
     max_concepts: int = 64
     decode_len: int = 192
     alignment: str = "fixed"
-    ordering_tau: float | None = None
     value_free: bool = False
 
     seed: int = 0
@@ -35,6 +34,7 @@ class Config:
     warmup_steps: int = 500
     teacher_lr: float = 6e-4
     cluster_lr: float = 6e-4
+    cluster_freeze: float = 0.3
     cluster_ramp: float = 0.3
     ae_lr: float = 6e-4
     prior_lr: float = 3e-4
@@ -55,6 +55,7 @@ class Config:
     cluster_metric: str = "cosine"
     cluster_threshold: float = 0.5
     cluster_temperature: float = 0.1
+    grouping_weight: float = 1.0
 
     sampler_steps: int = 24
     guidance: float = 1.5

@@ -20,6 +20,25 @@ def reparameterize(mu, logvar):
     return mu + torch.randn_like(mu) * (0.5 * logvar).exp()
 
 
+def minimax(distance):
+    for _ in range(math.ceil(math.log2(distance.shape[-1]))):
+        distance = torch.maximum(distance.unsqueeze(-1), distance.unsqueeze(-3)).amin(
+            dim=-2
+        )
+    return distance
+
+
+def block_min(distance, groups, count):
+    return distance.new_full((len(distance), count, count), math.inf).scatter_reduce(
+        1,
+        groups.unsqueeze(2).expand(-1, -1, count),
+        distance.new_full((*groups.shape, count), math.inf).scatter_reduce(
+            2, groups.unsqueeze(1).expand_as(distance), distance, "amin"
+        ),
+        "amin",
+    )
+
+
 def feed_forward(dim, hidden):
     return nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
 
@@ -210,39 +229,6 @@ class TransformerBlock(nn.Module):
         )
 
 
-class OrderingHead(nn.Module):
-    def __init__(self, dim: int, tau: float = 1.0):
-        super().__init__()
-        self.tau = tau
-        self.score = nn.Sequential(
-            nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1)
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        seq_len = x.shape[1]
-        scores = -self.score(x).squeeze(-1)
-        scores = scores / scores.std(dim=-1, keepdim=True).clamp_min(1e-4)
-
-        soft = (
-            (
-                (
-                    seq_len
-                    + 1
-                    - 2 * torch.arange(1, seq_len + 1, device=x.device, dtype=x.dtype)
-                ).unsqueeze(-1)
-                * scores.unsqueeze(1)
-                - (scores.unsqueeze(-1) - scores.unsqueeze(-2))
-                .abs()
-                .sum(dim=-1)
-                .unsqueeze(1)
-            )
-            / self.tau
-        ).softmax(dim=-1)
-        hard = F.one_hot(scores.argsort(dim=-1, descending=True), seq_len).to(x.dtype)
-
-        return (hard + soft - soft.detach()) @ x
-
-
 class Diffuser(nn.Module):
     def __init__(
         self,
@@ -252,7 +238,6 @@ class Diffuser(nn.Module):
         num_heads: int,
         num_encoder_layers: int,
         num_decoder_layers: int,
-        ordering_tau: float | None,
         max_len: int,
         max_concepts: int,
         decode_len: int,
@@ -279,9 +264,15 @@ class Diffuser(nn.Module):
         self.cluster_metric = "cosine"
         self.cluster_threshold = 0.5
         self.cluster_temperature = 0.1
+        self.grouping_weight = 1.0
+        self.rate_weight = 0.1
 
         self.embed_tokens, self.pos_embed = char_embeddings(vocab_size, dim, max_len)
-        self.query_embed = nn.Embedding(decode_len, dim)
+        self.query_embed, self.offset_embed = (
+            nn.Embedding(decode_len, dim),
+            nn.Embedding(max_len, dim),
+        )
+        self.end_token = nn.Parameter(torch.randn(1, 1, dim))
         self.encoder_blocks, self.decoder_blocks = (
             nn.ModuleList(
                 TransformerBlock(dim, hidden, num_heads, value_free=value_free)
@@ -291,15 +282,15 @@ class Diffuser(nn.Module):
         )
         self.cluster_norm = nn.LayerNorm(dim)
 
-        self.ordering = (
-            None if ordering_tau is None else OrderingHead(dim, ordering_tau)
-        )
         self.final_norm = nn.LayerNorm(dim)
         self.lm_head = nn.Linear(dim, vocab_size, bias=False)
         self.lm_head.weight = self.embed_tokens.weight
 
         self.to_mu, self.to_logvar = (nn.Linear(dim, latent_dim) for _ in range(2))
         self.from_latent = nn.Linear(latent_dim, dim)
+        self.span_head = nn.Sequential(
+            nn.Linear(latent_dim, dim), nn.GELU(), nn.Linear(dim, max_len)
+        )
         nn.init.zeros_(self.to_logvar.weight)
         nn.init.constant_(self.to_logvar.bias, -4.0)
 
@@ -385,7 +376,6 @@ class Diffuser(nn.Module):
 
     @torch.no_grad()
     def assign(self, e: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
-        positions = torch.arange(real.shape[1], device=real.device)
         distance = self.distance(e).masked_fill(
             ~(real.unsqueeze(2) & real.unsqueeze(1)), math.inf
         )
@@ -396,14 +386,17 @@ class Diffuser(nn.Module):
             linked = (distance <= threshold).float()
             for _ in range(math.ceil(math.log2(real.shape[1]))):
                 linked = (linked @ linked > 0).float()
-            roots = torch.where(real, linked.argmax(dim=-1), 0)
-            first = (roots == positions) & real
-            crowded = first.sum(dim=1) > self.max_concepts
+            index = self.number(torch.where(real, linked.argmax(dim=-1), 0), real)
+            crowded = index.masked_fill(~real, -1).amax(dim=1) >= self.max_concepts
             if not crowded.any():
-                return torch.where(
-                    real, (first.cumsum(dim=1) - 1).gather(1, roots), self.max_concepts
-                )
+                return index
             threshold = torch.where(crowded.view(-1, 1, 1), threshold * 1.5, threshold)
+
+    def number(self, roots: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+        first = (roots == torch.arange(real.shape[1], device=real.device)) & real
+        return torch.where(
+            real, (first.cumsum(dim=1) - 1).gather(1, roots), self.max_concepts
+        )
 
     def pool(
         self, e: torch.Tensor, index: torch.Tensor
@@ -417,16 +410,43 @@ class Diffuser(nn.Module):
         )
         return sums[:, :-1] / counts[:, :-1, None].clamp_min(1), counts[:, :-1] > 0
 
+    def spans(self, index: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+        ends = real.sum(dim=1, keepdim=True)
+        starts = (
+            index.new_full((index.shape[0], self.max_concepts + 1), self.max_len)
+            .scatter_reduce(
+                1,
+                index,
+                torch.arange(index.shape[1], device=index.device).expand_as(index),
+                "amin",
+            )[:, :-1]
+            .minimum(ends)
+        )
+        return torch.cat([starts[:, 1:], ends], dim=1) - starts
+
+    def summarize(
+        self, e: torch.Tensor, index: torch.Tensor, real: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        concepts, mask = self.pool(e, index)
+        return (
+            self.to_mu(concepts),
+            self.to_logvar(concepts).clamp(-8, 2),
+            mask,
+            self.spans(index, real),
+        )
+
     def encode(
         self, input_ids: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        e = self.embed_clusters(input_ids)
-        concepts, mask = self.pool(e, self.assign(e, input_ids != self.pad_id))
-        return self.to_mu(concepts), self.to_logvar(concepts).clamp(-8, 2), mask
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        e, real = self.embed_clusters(input_ids), input_ids != self.pad_id
+        return self.summarize(e, self.assign(e, real), real)
 
     def latents(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mu, _, mask = self.encode(input_ids)
+        mu, _, mask, _ = self.encode(input_ids)
         return mu, mask
+
+    def predict_spans(self, latents: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return (self.span_head(latents).argmax(dim=-1) + 1) * mask
 
     @torch.no_grad()
     def concept_index(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -445,19 +465,31 @@ class Diffuser(nn.Module):
         )
         same = patches.unsqueeze(2) == patches.unsqueeze(1)
         positive, negative = pairs & same, pairs & ~same
+        count = int(patches[real].max()) + 1
+        owner = patches.masked_fill(~real, 0)
+        bridged = minimax(
+            block_min(distance, patches.masked_fill(~real, count), count + 1)[
+                :, :count, :count
+            ]
+        )[
+            torch.arange(len(owner), device=owner.device).view(-1, 1, 1),
+            owner.unsqueeze(2),
+            owner.unsqueeze(1),
+        ]
         losses = F.binary_cross_entropy_with_logits(
-            (self.cluster_threshold - distance) / self.cluster_temperature,
+            (self.cluster_threshold - torch.where(same, distance, bridged))
+            / self.cluster_temperature,
             same.float(),
             reduction="none",
         )
-        linked = distance <= self.cluster_threshold
         index = self.assign(e, real)
+        together = index.unsqueeze(2) == index.unsqueeze(1)
         return sum(
             (losses * group).sum() / group.sum().clamp_min(1)
             for group in (positive, negative)
         ) / 2, {
-            "pos": ((linked & positive).sum() / positive.sum().clamp_min(1)).item(),
-            "neg": ((~linked & negative).sum() / negative.sum().clamp_min(1)).item(),
+            "pos": ((together & positive).sum() / positive.sum().clamp_min(1)).item(),
+            "neg": ((~together & negative).sum() / negative.sum().clamp_min(1)).item(),
             "concepts": (index.masked_fill(~real, -1).amax(dim=1) + 1)
             .float()
             .mean()
@@ -468,18 +500,37 @@ class Diffuser(nn.Module):
             .item(),
         }
 
-    def decode(self, latents: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        x = self.from_latent(latents)
-        x = torch.cat(
-            [x, self.query_embed.weight.to(x.dtype).expand(x.shape[0], -1, -1)], dim=1
+    def decode(
+        self,
+        latents: torch.Tensor,
+        mask: torch.Tensor,
+        spans: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        anchors = F.pad(
+            (self.predict_spans(latents, mask) if spans is None else spans).cumsum(
+                dim=1
+            ),
+            (1, 0),
         )
-        keys = F.pad(mask, (0, self.decode_len), value=True)[:, None, None, :]
+        positions = (
+            torch.arange(self.decode_len, device=latents.device)
+            * self.max_len
+            // self.decode_len
+        )
+        owner = (anchors.unsqueeze(1) <= positions.view(1, -1, 1)).sum(dim=-1) - 1
+        tokens = self.from_latent(latents)
+        tokens = torch.cat(
+            [tokens, self.end_token.to(tokens.dtype).expand(tokens.shape[0], -1, -1)],
+            dim=1,
+        )
+        x = (
+            tokens.gather(1, owner.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
+            + self.offset_embed(positions - anchors.gather(1, owner))
+            + self.query_embed.weight
+        )
         for block in self.decoder_blocks:
-            x = block(x, attn_mask=keys)
-        x = x[:, mask.shape[1] :]
-        return self.lm_head(
-            self.final_norm(x if self.ordering is None else self.ordering(x))
-        )
+            x = block(x)
+        return self.lm_head(self.final_norm(x))
 
     def prior_velocity(
         self,
@@ -574,7 +625,7 @@ class Diffuser(nn.Module):
             )
         ]
 
-    def forced_alignment(self, input_ids, lengths):
+    def forced_alignment(self, input_ids):
         return torch.full(
             (input_ids.shape[0], self.decode_len),
             self.pad_id,
@@ -583,10 +634,14 @@ class Diffuser(nn.Module):
         ).scatter(
             1,
             (
-                torch.arange(self.max_len, device=input_ids.device)
-                * self.decode_len
-                // lengths.unsqueeze(1)
-            ).clamp(max=self.decode_len - 1),
+                (
+                    torch.arange(self.max_len, device=input_ids.device)
+                    * self.decode_len
+                    + self.max_len
+                    - 1
+                )
+                // self.max_len
+            ).expand_as(input_ids),
             input_ids,
         )
 
@@ -612,10 +667,104 @@ class Diffuser(nn.Module):
             + (1 - self.ctc_weight)
             * F.cross_entropy(
                 logits.reshape(-1, logits.size(-1)),
-                self.forced_alignment(input_ids, lengths).reshape(-1),
+                self.forced_alignment(input_ids).reshape(-1),
             )
             * self.decode_len
             / lengths.float().mean()
+        )
+
+    def window_reconstruction(self, logits, input_ids):
+        if self.alignment == "fixed":
+            return F.cross_entropy(logits.float().mT, input_ids, reduction="none").sum(
+                dim=1
+            )
+
+        lengths = (input_ids != self.pad_id).sum(dim=1)
+        return F.ctc_loss(
+            F.log_softmax(logits.float(), dim=-1).transpose(0, 1),
+            input_ids[input_ids != self.pad_id],
+            torch.full_like(lengths, logits.shape[1]),
+            lengths,
+            blank=self.pad_id,
+            reduction="none",
+            zero_infinity=True,
+        )
+
+    @torch.no_grad()
+    def window_cost(self, e, index, input_ids):
+        mu, logvar, mask, spans = self.summarize(e, index, input_ids != self.pad_id)
+        kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
+        return self.window_reconstruction(self.decode(mu, mask, spans), input_ids) + (
+            (
+                self.rate_weight * kl.sum(dim=-1)
+                + F.cross_entropy(
+                    self.span_head(mu).float().mT,
+                    (spans - 1).clamp_min(0),
+                    reduction="none",
+                )
+            )
+            * mask
+        ).sum(dim=1)
+
+    def grouping_loss(self, e, index, input_ids) -> tuple[torch.Tensor, float]:
+        real = input_ids != self.pad_id
+        positions = torch.arange(real.shape[1], device=real.device)
+        lengths = real.sum(dim=1, keepdim=True)
+        left = (torch.rand(lengths.shape, device=real.device) * (lengths - 1)).long()
+        sides = index.gather(1, left), index.gather(1, left + 1)
+        first, last = (
+            index.new_full((len(index), self.max_concepts + 1), fill)
+            .scatter_reduce(1, index, positions.expand_as(index), reduce)
+            .gather(1, index)
+            for fill, reduce in ((real.shape[1], "amin"), (-1, "amax"))
+        )
+        size = F.one_hot(index, self.max_concepts + 1).sum(dim=1).gather(1, index)
+        run = F.pad(index[:, 1:] != index[:, :-1], (1, 0)).cumsum(dim=1)
+        own = run == run.gather(1, left)
+        detach = (last - first + 1 != size).gather(1, left)
+        split = detach | (sides[0] == sides[1])
+        a, b = (
+            torch.where(
+                detach,
+                (index == sides[0]) & (own == keep),
+                (index == side) & (~split | after),
+            )
+            for side, after, keep in zip(
+                sides, (positions <= left, positions > left), (True, False)
+            )
+        )
+        root_a, root_b = (
+            torch.where(side, positions, real.shape[1]).amin(dim=1, keepdim=True)
+            for side in (a, b)
+        )
+        together, apart = (
+            self.number(grouped, real)
+            for grouped in (
+                torch.where(a | b, torch.minimum(root_a, root_b), first),
+                torch.where(a, root_a, torch.where(b, root_b, first)),
+            )
+        )
+        link = torch.lt(
+            *self.window_cost(
+                e.repeat(2, 1, 1),
+                torch.cat([together, apart]).clamp_max(self.max_concepts),
+                input_ids.repeat(2, 1),
+            ).chunk(2)
+        )
+        valid = (lengths.squeeze(1) > 1) & (
+            apart.masked_fill(~real, -1).amax(dim=1) < self.max_concepts
+        )
+        bridge = (
+            self.distance(e)
+            .masked_fill(~(a.unsqueeze(2) & b.unsqueeze(1)), math.inf)
+            .amin(dim=(1, 2))
+        )
+        return (
+            F.binary_cross_entropy_with_logits(
+                ((self.cluster_threshold - bridge) / self.cluster_temperature)[valid],
+                link[valid].float(),
+            ),
+            (link != split.squeeze(1))[valid].float().mean().item(),
         )
 
     def strip(self, ids):
@@ -640,15 +789,22 @@ class Diffuser(nn.Module):
         )
 
     @torch.no_grad()
-    def readout(self, latents, mask):
+    def readout(self, latents, mask, spans=None):
         return [
             self.collapse(row)
-            for row in self.decode(latents, mask).argmax(dim=-1).tolist()
+            for row in self.decode(latents, mask, spans).argmax(dim=-1).tolist()
         ]
 
     def compute_ae_loss(self, token_lists):
         input_ids = self._prepare_batch(token_lists)
-        mu, logvar, mask = self.encode(input_ids)
+        e, real = self.embed_clusters(input_ids), input_ids != self.pad_id
+        index = self.assign(e, real)
+        mu, logvar, mask, spans = self.summarize(e, index, real)
+        grouping, regroup = (
+            self.grouping_loss(e, index, input_ids)
+            if self.training and self.grouping_weight > 0
+            else (mu.new_zeros(()), 0.0)
+        )
 
         z = reparameterize(mu, logvar) if self.training else mu
         if self.training and self.decoder_noise > 0:
@@ -656,23 +812,35 @@ class Diffuser(nn.Module):
                 dim=0
             ).detach() * torch.randn_like(z)
 
-        logits = self.decode(z, mask)
+        logits = self.decode(z, mask, spans)
         predictions = logits.argmax(dim=-1)
+        span_logits = self.span_head(z)[mask].float()
         ce = self.reconstruction_loss(logits, input_ids)
+        layout = F.cross_entropy(span_logits, spans[mask] - 1)
         kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())[mask].mean(dim=0)
         concepts = mask.sum(dim=1).float().mean()
 
-        return ce + self.kl_weight * kl.clamp_min(
-            self.free_bits
-        ).sum() * concepts / self.max_len, {
+        return ce + self.grouping_weight * grouping + (
+            self.kl_weight * kl.clamp_min(self.free_bits).sum() + layout
+        ) * concepts / self.max_len, {
             "ce": ce.item(),
+            "regroup": regroup,
             "kl": (kl.sum() * concepts).item(),
+            "span": (span_logits.argmax(dim=-1) + 1 == spans[mask])
+            .float()
+            .mean()
+            .item(),
             "concepts": concepts.item(),
             "len": (
                 (
                     (predictions != self.pad_id)
-                    & F.pad(
-                        predictions[:, 1:] != predictions[:, :-1], (0, 1), value=True
+                    & (
+                        F.pad(
+                            predictions[:, 1:] != predictions[:, :-1],
+                            (0, 1),
+                            value=True,
+                        )
+                        | (self.alignment == "fixed")
                     )
                 ).sum(dim=1)
                 / (input_ids != self.pad_id).sum(dim=1)
@@ -962,7 +1130,6 @@ def build_model(config, tokenizer) -> Diffuser:
         num_heads=config.num_heads,
         num_encoder_layers=config.num_cluster_blocks,
         num_decoder_layers=config.num_decoder_blocks,
-        ordering_tau=config.ordering_tau,
         max_len=config.max_len,
         max_concepts=config.max_concepts,
         decode_len=config.decoder_len,
@@ -980,4 +1147,6 @@ def build_model(config, tokenizer) -> Diffuser:
     model.cluster_metric = config.cluster_metric
     model.cluster_threshold = config.cluster_threshold
     model.cluster_temperature = config.cluster_temperature
+    model.grouping_weight = config.grouping_weight
+    model.rate_weight = config.kl_weight
     return model
