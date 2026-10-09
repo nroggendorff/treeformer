@@ -288,11 +288,13 @@ class Diffuser(nn.Module):
 
         self.to_mu, self.to_logvar = (nn.Linear(dim, latent_dim) for _ in range(2))
         self.from_latent = nn.Linear(latent_dim, dim)
+        self.span_embed = nn.Embedding(max_len + 1, dim)
         self.span_head = nn.Sequential(
             nn.Linear(latent_dim, dim), nn.GELU(), nn.Linear(dim, max_len)
         )
         nn.init.zeros_(self.to_logvar.weight)
         nn.init.constant_(self.to_logvar.bias, -4.0)
+        nn.init.zeros_(self.span_embed.weight)
 
         self.prior_time = nn.Sequential(
             nn.Linear(prior_dim, prior_dim), nn.SiLU(), nn.Linear(prior_dim, prior_dim)
@@ -428,11 +430,13 @@ class Diffuser(nn.Module):
         self, e: torch.Tensor, index: torch.Tensor, real: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         concepts, mask = self.pool(e, index)
+        spans = self.spans(index, real)
+        concepts = concepts + self.span_embed(spans)
         return (
             self.to_mu(concepts),
             self.to_logvar(concepts).clamp(-8, 2),
             mask,
-            self.spans(index, real),
+            spans,
         )
 
     def encode(
@@ -831,9 +835,9 @@ class Diffuser(nn.Module):
 
         logits = self.decode(z, mask, spans)
         predictions = logits.argmax(dim=-1)
-        span_logits = self.span_head(z)[mask].float()
+        span_logits = self.span_head(torch.stack([mu, z]))[:, mask].float()
         ce = self.reconstruction_loss(logits, input_ids)
-        layout = F.cross_entropy(span_logits, spans[mask] - 1)
+        layout = F.cross_entropy(span_logits.mT, (spans[mask] - 1).expand(2, -1))
         kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())[mask].mean(dim=0)
         concepts = mask.sum(dim=1).float().mean()
 
@@ -845,7 +849,7 @@ class Diffuser(nn.Module):
             "within": within,
             "between": between,
             "kl": (kl.sum() * concepts).item(),
-            "span": (span_logits.argmax(dim=-1) + 1 == spans[mask])
+            "span": (span_logits[0].argmax(dim=-1) + 1 == spans[mask])
             .float()
             .mean()
             .item(),
