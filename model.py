@@ -306,7 +306,9 @@ class Diffuser(nn.Module):
         self.context_proj, self.target_proj = (
             nn.Linear(width, prior_dim) for width in (latent_dim, latent_dim + 1)
         )
+        self.estimate_proj = nn.Linear(latent_dim + 1, prior_dim, bias=False)
         self.context_dropout = 0.1
+        self.churn = 1.0
         self.prior_blocks = nn.ModuleList(
             TransformerBlock(
                 prior_dim,
@@ -335,6 +337,7 @@ class Diffuser(nn.Module):
                     self.prior_blocks,
                     self.context_proj,
                     self.target_proj,
+                    self.estimate_proj,
                     self.prior_final_modulation,
                     self.prior_final_linear,
                 ),
@@ -542,12 +545,17 @@ class Diffuser(nn.Module):
         t: torch.Tensor,
         context: torch.Tensor,
         context_mask: torch.Tensor,
+        estimate: torch.Tensor,
     ) -> torch.Tensor:
-        c = self.prior_time(timestep_embedding(t, self.prior_dim)).to(latents.dtype)
+        c = self.prior_time(timestep_embedding(t * 1000, self.prior_dim)).to(
+            latents.dtype
+        )
         x = torch.cat(
             [
                 self.context_proj(context) + self.context_type,
-                self.target_proj(latents) + self.target_type,
+                self.target_proj(latents)
+                + self.estimate_proj(estimate.to(latents.dtype))
+                + self.target_type,
             ],
             dim=1,
         )
@@ -578,17 +586,30 @@ class Diffuser(nn.Module):
             self.latent_dim + 1,
             device=prefix_ids.device,
         )
+        estimate = torch.zeros_like(latents).repeat(2, 1, 1)
         for step in range(steps):
-            conditional, unconditional = self.prior_velocity(
+            t, after = step / steps, (step + 1) / steps
+            velocity = self.prior_velocity(
                 latents.repeat(2, 1, 1),
-                torch.full(context.shape[:1], step / steps, device=context.device),
+                torch.full(context.shape[:1], t, device=context.device),
                 context,
                 context_mask,
-            ).chunk(2)
-            latents = (
-                latents
-                + (unconditional + guidance * (conditional - unconditional)) / steps
+                estimate,
+            ).float()
+            estimate = latents.repeat(2, 1, 1) + (1 - t) * velocity
+            conditional, unconditional = velocity.chunk(2)
+            velocity = unconditional + guidance * (conditional - unconditional)
+            clean = latents + (1 - t) * velocity
+            noise = clean - velocity
+            noise = torch.cat(
+                [
+                    (1 - self.churn**2) ** 0.5 * noise[..., :-1]
+                    + self.churn * torch.randn_like(noise[..., :-1]),
+                    noise[..., -1:],
+                ],
+                dim=-1,
             )
+            latents = after * clean + (1 - after) * noise
         return (
             latents[..., :-1] * self.latent_std + self.latent_mean,
             latents[..., -1] > 0,
@@ -933,16 +954,28 @@ class Diffuser(nn.Module):
         context = torch.where(
             dropped.unsqueeze(-1), self.null_context.to(context.dtype), context
         )
+        context_mask = context_mask | dropped
         noise = torch.randn_like(target)
-        t = torch.rand(target.shape[0], device=target.device, dtype=target.dtype)
+        t = torch.sigmoid(torch.randn(target.shape[0], device=target.device)).to(
+            target.dtype
+        )
+        x = noise + t.view(-1, 1, 1) * (target - noise)
+        estimate = torch.zeros_like(x)
+        selected = torch.rand(x.shape[0], device=x.device) < 0.5
+        with torch.no_grad():
+            estimate[selected] = (
+                x[selected]
+                + (1 - t[selected].view(-1, 1, 1))
+                * self.prior_velocity(
+                    x[selected],
+                    t[selected],
+                    context[selected],
+                    context_mask[selected],
+                    estimate[selected],
+                )
+            ).to(x.dtype)
         loss = F.mse_loss(
-            self.prior_velocity(
-                noise + t.view(-1, 1, 1) * (target - noise),
-                t,
-                context,
-                context_mask | dropped,
-            ),
-            target - noise,
+            self.prior_velocity(x, t, context, context_mask, estimate), target - noise
         )
         return loss, {"mse": loss.item(), "var": target.var().item()}
 
@@ -1167,6 +1200,7 @@ def build_model(config, tokenizer) -> Diffuser:
 
     model.free_bits = config.free_bits
     model.context_dropout = config.context_dropout
+    model.churn = config.churn
     model.cluster_metric = config.cluster_metric
     model.cluster_threshold = config.cluster_threshold
     model.cluster_temperature = config.cluster_temperature

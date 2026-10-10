@@ -60,6 +60,7 @@ class Config:
 
     sampler_steps: int = 24
     guidance: float = 1.5
+    churn: float = 1.0
     temperature: float = 0.0
 
     teacher_checkpoint: str = "teacher.pt"

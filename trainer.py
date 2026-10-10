@@ -333,6 +333,85 @@ class Trainer:
             ).item(),
         }
 
+    @torch.no_grad()
+    def manifold_report(self, n=1024, bank=4096) -> dict:
+        self.model.eval()
+        keep = self.model.max_len // 2
+
+        def normalized(latents, mask):
+            return ((latents.float() - self.model.latent_mean) / self.model.latent_std)[
+                mask
+            ]
+
+        def new(latents, mask, context_ids):
+            return normalized(
+                latents,
+                mask
+                & (
+                    torch.arange(mask.shape[1], device=mask.device)
+                    >= self.model.latents(context_ids)[1].sum(dim=1, keepdim=True)
+                ),
+            )
+
+        with self.autocast():
+            reference = torch.cat(
+                [
+                    normalized(
+                        *self.model.latents(
+                            self.model._prepare_batch(
+                                self.corpus.train_tokens[
+                                    start : start + self.config.batch_size
+                                ]
+                            )
+                        )
+                    )
+                    for start in range(
+                        0,
+                        min(bank, len(self.corpus.train_tokens)),
+                        self.config.batch_size,
+                    )
+                ]
+            )
+            splits = [
+                self.model.split_batch(
+                    self.corpus.val_tokens[start : start + self.config.batch_size], keep
+                )
+                for start in range(
+                    0, min(n, len(self.corpus.val_tokens)), self.config.batch_size
+                )
+            ]
+            real = torch.cat(
+                [
+                    new(*self.model.latents(target_ids), context_ids)
+                    for context_ids, target_ids in splits
+                ]
+            )
+            sampled = torch.cat(
+                [
+                    new(
+                        *self.model.continue_slots(
+                            context_ids, self.config.sampler_steps, self.config.guidance
+                        ),
+                        context_ids,
+                    )
+                    for context_ids, _ in splits
+                ]
+            )
+        self.model.train()
+        return {
+            name: torch.cat(
+                [
+                    torch.cdist(chunk, reference).amin(dim=1)
+                    for chunk in points.split(1024)
+                ]
+            )
+            .pow(2)
+            .div(reference.shape[1])
+            .median()
+            .item()
+            for name, points in (("real", real), ("sampled", sampled))
+        }
+
     def preview_reconstructions(self, n=2, label=""):
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
@@ -529,6 +608,7 @@ class Trainer:
             f"{self.model.continuation_report(self.corpus.val_tokens[:self.config.batch_size], self.config.sampler_steps, self.config.guidance)}"
         )
         print(f"word rate: {self.word_rates()}")
+        print(f"manifold: {self.manifold_report()}")
         self.preview_samples(label="after prior phase")
 
     def train(self):
@@ -551,6 +631,15 @@ class Trainer:
                 f"  guidance={guidance:.1f}  "
                 f"{self.model.continuation_report(self.corpus.val_tokens[:self.config.batch_size], self.config.sampler_steps, guidance)}"
             )
+
+        print("sampler churn:")
+        for churn in (0.0, 0.5, 1.0):
+            self.model.churn = churn
+            print(
+                f"  churn={churn:.1f}  manifold {self.manifold_report(n=256)}  "
+                f"word rate {self.word_rates()}"
+            )
+        self.model.churn = self.config.churn
 
         keep = self.model.max_len // 2
         prefixes = [tokens[:keep] for tokens in self.corpus.val_tokens[:4]]
