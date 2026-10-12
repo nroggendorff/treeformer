@@ -25,7 +25,7 @@ class Config:
     max_len: int = 128
     max_concepts: int = 64
     decode_len: int = 192
-    alignment: str = "fixed"
+    alignment: str = "tree"
     value_free: bool = False
 
     seed: int = 0
@@ -60,6 +60,8 @@ class Config:
     cluster_temperature: float = 0.1
     grouping_weight: float = 1.0
     cluster_lr_scale: float = 0.25
+    fork_temperature: float = 0.1
+    concept_cost: float = 1.5
 
     sampler_steps: int = 24
     guidance: float = 1.5
