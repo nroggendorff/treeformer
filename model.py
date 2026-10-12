@@ -110,10 +110,15 @@ class ValueFreeAttention(nn.Module):
         self.gamma = nn.Parameter(torch.zeros(num_heads, 1, 1))
 
     def forward(
-        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, dim = x.shape
         cos, sin = rope_tables(seq_len, self.head_dim, x.device, x.dtype)
+        if positions is not None:
+            cos, sin = cos[positions], sin[positions]
         q, k, v = (
             rotate(
                 t.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(
@@ -144,10 +149,15 @@ class StandardAttention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def forward(
-        self, x: torch.Tensor, attn_mask: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, dim = x.shape
         cos, sin = rope_tables(seq_len, self.head_dim, x.device, x.dtype)
+        if positions is not None:
+            cos, sin = cos[positions], sin[positions]
         q, k, v = (
             self.qkv(x)
             .reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim)
@@ -213,19 +223,73 @@ class TransformerBlock(nn.Module):
         x: torch.Tensor,
         c: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.modulation is None:
-            x = x + self.attn(self.ln1(x), attn_mask)
+            x = x + self.attn(self.ln1(x), attn_mask, positions)
             return x + self.mlp(self.ln2(x))
 
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.modulation(c).chunk(6, dim=1)
         )
         x = x + gate_msa.unsqueeze(1) * self.attn(
-            modulate(self.ln1(x), shift_msa, scale_msa), attn_mask
+            modulate(self.ln1(x), shift_msa, scale_msa), attn_mask, positions
         )
         return x + gate_mlp.unsqueeze(1) * self.mlp(
             modulate(self.ln2(x), shift_mlp, scale_mlp)
+        )
+
+
+class ValueHead(nn.Module):
+    def __init__(
+        self,
+        latent_dim: int,
+        dim: int,
+        hidden: int,
+        num_heads: int,
+        num_layers: int,
+        value_free: bool = False,
+    ):
+        super().__init__()
+        self.proj = nn.Linear(latent_dim, dim)
+        self.token = nn.Parameter(torch.zeros(1, 1, dim))
+        self.blocks = nn.ModuleList(
+            TransformerBlock(dim, hidden, num_heads, value_free=value_free)
+            for _ in range(num_layers)
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.out = nn.Linear(dim, 1)
+
+    def forward(self, latents: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        x = torch.cat(
+            [self.token.expand(len(latents), -1, -1), self.proj(latents)], dim=1
+        )
+        keys = F.pad(mask, (1, 0), value=True)[:, None, None, :]
+        for block in self.blocks:
+            x = block(x, attn_mask=keys)
+        return self.out(self.norm(x[:, 0])).squeeze(-1).float()
+
+
+class RankHead(ValueHead):
+    def forward(self, latents: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        batch_size, passages, slots, _ = latents.shape
+        x = torch.cat(
+            [
+                self.token.unsqueeze(1).expand(batch_size, passages, -1, -1),
+                self.proj(latents),
+            ],
+            dim=2,
+        ).flatten(1, 2)
+        owner = torch.arange(passages, device=x.device).repeat_interleave(slots + 1)
+        across = F.pad(mask, (1, 0), value=True).flatten(1)[:, None, None, :]
+        within = across & (owner.unsqueeze(1) == owner.unsqueeze(0))
+        positions = torch.arange(slots + 1, device=x.device).repeat(passages)
+        for i, block in enumerate(self.blocks):
+            x = block(x, attn_mask=across if i % 2 else within, positions=positions)
+        return (
+            self.out(self.norm(x.view(batch_size, passages, slots + 1, -1)[:, :, 0]))
+            .squeeze(-1)
+            .float()
         )
 
 
@@ -245,6 +309,9 @@ class Diffuser(nn.Module):
         latent_dim: int,
         prior_dim: int,
         num_prior_layers: int,
+        num_value_layers: int,
+        num_rank_layers: int,
+        value_windows: int,
         pad_id: int,
         eos_id: int,
         value_free: bool = False,
@@ -252,6 +319,7 @@ class Diffuser(nn.Module):
         super().__init__()
         self.latent_dim, self.prior_dim = latent_dim, prior_dim
         self.max_len, self.max_concepts = max_len, max_concepts
+        self.value_windows = value_windows
         self.decode_len, self.alignment = decode_len, alignment
         assert alignment in ("fixed", "ctc")
         assert alignment == "ctc" or decode_len == max_len
@@ -325,11 +393,19 @@ class Diffuser(nn.Module):
         nn.init.zeros_(self.prior_final_linear.weight)
         nn.init.zeros_(self.prior_final_linear.bias)
 
+        self.value_head, self.rank_head = (
+            head(latent_dim, dim, hidden, num_heads, depth, value_free)
+            for head, depth in (
+                (ValueHead, num_value_layers),
+                (RankHead, num_rank_layers),
+            )
+        )
+
         self.register_buffer("latent_mean", torch.zeros(latent_dim))
         self.register_buffer("latent_std", torch.ones(latent_dim))
 
     def phase_parameters(self, phase: str) -> list[nn.Parameter]:
-        prior_ids, cluster_ids = (
+        prior_ids, cluster_ids, value_ids, rank_ids = (
             {id(p) for module in modules for p in module.parameters()}
             for modules in (
                 (
@@ -347,6 +423,8 @@ class Diffuser(nn.Module):
                     self.encoder_blocks,
                     self.cluster_norm,
                 ),
+                (self.value_head,),
+                (self.rank_head,),
             )
         )
         prior_ids |= {
@@ -357,7 +435,9 @@ class Diffuser(nn.Module):
         selected = {
             "prior": prior_ids,
             "clusters": cluster_ids,
-            "ae": {id(p) for p in self.parameters()} - prior_ids,
+            "value": value_ids,
+            "rank": rank_ids,
+            "ae": {id(p) for p in self.parameters()} - prior_ids - value_ids - rank_ids,
         }[phase]
         return [p for p in self.parameters() if id(p) in selected]
 
@@ -938,8 +1018,13 @@ class Diffuser(nn.Module):
             self._prepare_batch(windows),
         )
 
-    def compute_prior_loss(self, token_lists) -> tuple[torch.Tensor, dict]:
-        prefix_ids, window_ids = self.split_batch(token_lists)
+    def flow_errors(
+        self,
+        prefix_ids: torch.Tensor,
+        window_ids: torch.Tensor,
+        reference: "Diffuser | None" = None,
+        paired: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         with torch.no_grad():
             latents, mask = self._normalized_latents(window_ids)
             target = torch.cat(
@@ -947,21 +1032,33 @@ class Diffuser(nn.Module):
             )
             context, context_mask = self._normalized_latents(prefix_ids)
 
+        def draw(sample):
+            if not paired:
+                return sample(len(target))
+            half = sample(len(target) // 2)
+            return torch.cat([half, half])
+
         dropped = (
-            torch.rand(context.shape[0], 1, device=context.device)
+            draw(lambda n: torch.rand(n, 1, device=context.device))
             < self.context_dropout
         )
         context = torch.where(
             dropped.unsqueeze(-1), self.null_context.to(context.dtype), context
         )
         context_mask = context_mask | dropped
-        noise = torch.randn_like(target)
-        t = torch.sigmoid(torch.randn(target.shape[0], device=target.device)).to(
-            target.dtype
+        noise = draw(
+            lambda n: torch.randn(
+                n, *target.shape[1:], device=target.device, dtype=target.dtype
+            )
+        )
+        t = draw(
+            lambda n: torch.sigmoid(torch.randn(n, device=target.device)).to(
+                target.dtype
+            )
         )
         x = noise + t.view(-1, 1, 1) * (target - noise)
         estimate = torch.zeros_like(x)
-        selected = torch.rand(x.shape[0], device=x.device) < 0.5
+        selected = draw(lambda n: torch.rand(n, device=x.device)) < 0.5
         with torch.no_grad():
             estimate[selected] = (
                 x[selected]
@@ -974,10 +1071,94 @@ class Diffuser(nn.Module):
                     estimate[selected],
                 )
             ).to(x.dtype)
-        loss = F.mse_loss(
-            self.prior_velocity(x, t, context, context_mask, estimate), target - noise
+        errors = (
+            (
+                self.prior_velocity(x, t, context, context_mask, estimate)
+                - (target - noise)
+            )
+            .pow(2)
+            .mean(dim=(1, 2))
         )
+        if reference is None:
+            return errors, target, None
+        with torch.no_grad():
+            fixed = (
+                (
+                    reference.prior_velocity(x, t, context, context_mask, estimate)
+                    - (target - noise)
+                )
+                .pow(2)
+                .mean(dim=(1, 2))
+            )
+        return errors, target, fixed
+
+    def compute_prior_loss(self, token_lists) -> tuple[torch.Tensor, dict]:
+        errors, target, _ = self.flow_errors(*self.split_batch(token_lists))
+        loss = errors.mean()
         return loss, {"mse": loss.item(), "var": target.var().item()}
+
+    def passages(self, token_lists) -> tuple[torch.Tensor, torch.Tensor]:
+        width = self.max_len - 1
+        texts = [list(tokens)[-width * self.value_windows :] for tokens in token_lists]
+        slots, chunks = zip(
+            *(
+                (row * self.value_windows + window, text[start : start + width])
+                for row, text in enumerate(texts)
+                for window, start in enumerate(range(0, max(len(text), 1), width))
+            )
+        )
+        with torch.no_grad():
+            latents, mask = self._normalized_latents(
+                self._prepare_batch(chunks, add_eos=False)
+            )
+        index = torch.tensor(slots, device=latents.device)
+        return (
+            latents.new_zeros(len(texts) * self.value_windows, *latents.shape[1:])
+            .index_copy(0, index, latents)
+            .view(len(texts), -1, latents.shape[-1]),
+            mask.new_zeros(len(texts) * self.value_windows, mask.shape[1])
+            .index_copy(0, index, mask)
+            .view(len(texts), -1),
+        )
+
+    def value(self, token_lists, head: nn.Module | None = None) -> torch.Tensor:
+        return (self.value_head if head is None else head)(*self.passages(token_lists))
+
+    def rank(self, groups, head: nn.Module | None = None) -> torch.Tensor:
+        latents, mask = self.passages([text for group in groups for text in group])
+        return (self.rank_head if head is None else head)(
+            latents.view(len(groups), -1, *latents.shape[1:]),
+            mask.view(len(groups), -1, mask.shape[-1]),
+        )
+
+    def preference_margins(
+        self, pairs, head: nn.Module | None = None, joint: bool = False
+    ) -> torch.Tensor:
+        scores = (
+            self.rank(pairs, head)
+            if joint
+            else self.value([text for pair in pairs for text in pair], head).view(-1, 2)
+        )
+        return scores[:, 0] - scores[:, 1]
+
+    def compute_value_loss(self, pairs) -> tuple[torch.Tensor, dict]:
+        margins = self.preference_margins(pairs)
+        loss = F.softplus(-margins).mean()
+        return loss, {
+            "bt": loss.item(),
+            "acc": (margins > 0).float().mean().item(),
+            "margin": margins.mean().item(),
+        }
+
+    def compute_rank_loss(self, groups) -> tuple[torch.Tensor, dict]:
+        logits = self.rank(groups)
+        loss = F.cross_entropy(
+            logits, torch.zeros(len(logits), dtype=torch.long, device=logits.device)
+        )
+        return loss, {
+            "ce": loss.item(),
+            "acc": (logits.argmax(dim=1) == 0).float().mean().item(),
+        }
 
     @torch.no_grad()
     def tolerance_curve(
@@ -1099,6 +1280,130 @@ class Diffuser(nn.Module):
             self.collapse(ids)[len(prefix) :] for prefix, ids in zip(kept, token_ids)
         ]
 
+    @torch.no_grad()
+    def search(
+        self,
+        prompts,
+        head: nn.Module,
+        branches: int,
+        depth: int,
+        simulations: int,
+        exploration: float,
+        steps: int = 24,
+        guidance: float = 1.5,
+    ) -> tuple[list, list, dict]:
+        texts = [list(prompt) for prompt in prompts]
+        roots, depths = list(range(len(texts))), [0] * len(texts)
+        children = [[] for _ in texts]
+        own = self.value(texts, head).tolist()
+        visits, totals = [1] * len(texts), list(own)
+
+        def expand(nodes):
+            if not (sources := [node for node in nodes for _ in range(branches)]):
+                return
+            grown = [
+                texts[node] + written
+                for node, written in zip(
+                    sources,
+                    self.generate(
+                        [texts[node] for node in sources],
+                        steps=steps,
+                        guidance=guidance,
+                    ),
+                )
+            ]
+            for node, text, value in zip(
+                sources, grown, self.value(grown, head).tolist()
+            ):
+                children[node].append(len(texts))
+                texts.append(text)
+                roots.append(roots[node])
+                depths.append(depths[node] + 1)
+                children.append([])
+                own.append(value)
+                visits.append(0)
+                totals.append(0.0)
+
+        def q(node):
+            return totals[node] / visits[node] if visits[node] else own[node]
+
+        def score(node, child, low, high):
+            return (q(child) - low) / max(
+                high - low, 1e-6
+            ) + exploration / branches * visits[node] ** 0.5 / (1 + visits[child])
+
+        expand(range(len(prompts)))
+        for _ in range(simulations):
+            low, high = (
+                [
+                    reduce(value for value, r in zip(own, roots) if r == root)
+                    for root in range(len(prompts))
+                ]
+                for reduce in (min, max)
+            )
+            paths = []
+            for root in range(len(prompts)):
+                path = [root]
+                while children[path[-1]] and visits[path[-1]]:
+                    path.append(
+                        max(
+                            children[path[-1]],
+                            key=lambda child: score(
+                                path[-1], child, low[root], high[root]
+                            ),
+                        )
+                    )
+                paths.append(path)
+            expand(
+                [
+                    path[-1]
+                    for path in paths
+                    if not visits[path[-1]] and depths[path[-1]] < depth
+                ]
+            )
+            for path in paths:
+                for node in path:
+                    visits[node] += 1
+                    totals[node] += own[path[-1]]
+
+        keep = self.max_len // 2
+        first = [child for root in range(len(prompts)) for child in children[root]]
+        chosen = [
+            max(children[root], key=visits.__getitem__) for root in range(len(prompts))
+        ]
+        targets = [
+            (texts[node], (totals[node] - own[node]) / (visits[node] - 1))
+            for node in range(len(texts))
+            if visits[node] > 1
+        ]
+        ranked = [
+            (node, max(children[node], key=q), min(children[node], key=q))
+            for node in range(len(texts))
+            if children[node]
+        ]
+        return (
+            [
+                (
+                    texts[node][-keep:],
+                    *(
+                        texts[node][-keep:] + texts[child][len(texts[node]) :]
+                        for child in (best, worst)
+                    ),
+                )
+                for node, best, worst in ranked
+                if q(best) > q(worst)
+            ],
+            targets,
+            {
+                "root": sum(own[: len(prompts)]) / len(prompts),
+                "sample": sum(own[child] for child in first) / len(first),
+                "chosen": sum(own[child] for child in chosen) / len(chosen),
+                "target": sum(target for _, target in targets[: len(prompts)])
+                / len(prompts),
+                "nodes": len(texts) / len(prompts),
+            },
+        )
+
 
 class CharLM(nn.Module):
     def __init__(
@@ -1193,6 +1498,9 @@ def build_model(config, tokenizer) -> Diffuser:
         latent_dim=config.latent_dim,
         prior_dim=config.prior_dim,
         num_prior_layers=config.num_prior_blocks,
+        num_value_layers=config.num_value_blocks,
+        num_rank_layers=config.num_rank_blocks,
+        value_windows=config.value_windows,
         pad_id=tokenizer.pad_token_id,
         eos_id=tokenizer.eos_token_id,
         value_free=config.value_free,

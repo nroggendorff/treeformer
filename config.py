@@ -17,6 +17,9 @@ class Config:
     num_decoder_blocks: int = 12
     num_prior_blocks: int = 20
     num_teacher_blocks: int = 8
+    num_value_blocks: int = 4
+    num_rank_blocks: int = 4
+    value_windows: int = 4
     prior_dim: int = 384
     latent_dim: int = 64
     max_len: int = 128
@@ -63,9 +66,29 @@ class Config:
     churn: float = 1.0
     temperature: float = 0.0
 
+    value_dataset: str = "stanfordnlp/SHP"
+    value_examples: int = 400000
+    value_val_examples: int = 4096
+    value_epochs: int = 1
+    value_lr: float = 3e-4
+
+    search_iterations: int = 200
+    search_roots: int = 16
+    search_branches: int = 4
+    search_depth: int = 3
+    search_simulations: int = 8
+    search_exploration: float = 1.25
+    search_lr: float = 5e-5
+    search_anchor: float = 1.0
+    search_beta: float = 500.0
+    value_sync: int = 25
+
     teacher_checkpoint: str = "teacher.pt"
     cluster_checkpoint: str = "clusters.pt"
     ae_checkpoint: str = "ae.pt"
+    prior_checkpoint: str = "prior.pt"
+    value_checkpoint: str = "value.pt"
+    rank_checkpoint: str = "rank.pt"
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     autocast_dtype: torch.dtype = torch.bfloat16
 

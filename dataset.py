@@ -53,6 +53,56 @@ class Corpus:
         ]
         return sum(word in self.known_words for word in words) / max(len(words), 1)
 
+    def repetition(self, texts) -> float:
+        words = [
+            found for text in texts if (found := re.findall(r"[a-z0-9]+", text.lower()))
+        ]
+        return sum(1 - len(set(row)) / len(row) for row in words) / max(len(words), 1)
+
+
+PREFERENCES = {
+    "Anthropic/hh-rlhf": lambda row: tuple(
+        row[key].rsplit("\n\nAssistant:", 1)[-1].strip()
+        for key in ("chosen", "rejected")
+    ),
+    "stanfordnlp/SHP": lambda row: (
+        (row["human_ref_A"], row["human_ref_B"])[:: 1 if row["labels"] else -1]
+        if row["score_ratio"] >= 2
+        else None
+    ),
+}
+
+
+def load_preferences(config: Config, tokenizer) -> tuple[list, list]:
+    limit = config.value_windows * (config.max_len - 1)
+    extract = PREFERENCES[config.value_dataset]
+
+    def pairs(split, count):
+        texts = [
+            text[:limit]
+            for pair in map(
+                extract,
+                tqdm(
+                    load_dataset(config.value_dataset, split=split).shuffle(
+                        config.seed
+                    ),
+                    desc=f"Reading {split} preferences",
+                ),
+            )
+            if pair is not None
+            for text in pair
+        ]
+        tokens = tokenizer(texts, add_special_tokens=False)["input_ids"]
+        return [
+            (chosen, rejected)
+            for chosen, rejected in zip(tokens[::2], tokens[1::2])
+            if chosen and rejected and chosen != rejected
+        ][:count]
+
+    return pairs("train", config.value_examples), pairs(
+        "test", config.value_val_examples
+    )
+
 
 def load_corpus(config: Config) -> Corpus:
     texts = [

@@ -1,9 +1,11 @@
+import copy
 import itertools
 import math
 import os
 import random
 
 import torch
+import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from tqdm import tqdm
@@ -39,13 +41,19 @@ def format_metric(value) -> str:
 
 class Trainer:
     def __init__(
-        self, config: Config, model: Diffuser, teacher: CharLM, corpus: Corpus
+        self,
+        config: Config,
+        model: Diffuser,
+        teacher: CharLM,
+        corpus: Corpus,
+        preferences: tuple[list, list],
     ):
-        self.config, self.model, self.teacher, self.corpus = (
+        self.config, self.model, self.teacher, self.corpus, self.preferences = (
             config,
             model,
             teacher,
             corpus,
+            preferences,
         )
         random.seed(config.seed)
         torch.manual_seed(config.seed)
@@ -60,32 +68,29 @@ class Trainer:
                 config.prior_epochs,
             )
         )
+        self.value_steps = (
+            math.ceil(len(preferences[0]) / config.batch_size) * config.value_epochs
+        )
 
     def schedule(self, total_steps):
+        warmup = min(self.config.warmup_steps, total_steps // 10)
         return lambda step: (
-            (step + 1) / self.config.warmup_steps
-            if step < self.config.warmup_steps
+            (step + 1) / warmup
+            if step < warmup
             else self.config.min_lr_ratio
             + (1 - self.config.min_lr_ratio)
             * 0.5
-            * (
-                1
-                + math.cos(
-                    math.pi
-                    * (step - self.config.warmup_steps)
-                    / max(total_steps - self.config.warmup_steps, 1)
-                )
-            )
+            * (1 + math.cos(math.pi * (step - warmup) / max(total_steps - warmup, 1)))
         )
 
-    def batches(self):
-        order = list(range(len(self.corpus.train_tokens)))
+    def batches(self, data=None):
+        data = self.corpus.train_tokens if data is None else data
+        order = list(range(len(data)))
         while True:
             random.shuffle(order)
             for start in range(0, len(order), self.config.batch_size):
                 if batch := [
-                    self.corpus.train_tokens[i]
-                    for i in order[start : start + self.config.batch_size]
+                    data[i] for i in order[start : start + self.config.batch_size]
                 ]:
                     yield batch
 
@@ -110,6 +115,7 @@ class Trainer:
         ramp_scale=1.0,
         keep_best=None,
         keep_after=0.0,
+        data=None,
     ):
         schedule = self.schedule(total_steps)
         ramped_schedule = lambda step: (
@@ -145,7 +151,7 @@ class Trainer:
 
         self.model.train()
         bar = tqdm(
-            enumerate(itertools.islice(self.batches(), total_steps)),
+            enumerate(itertools.islice(self.batches(data), total_steps)),
             total=total_steps,
             desc=name,
         )
@@ -194,16 +200,13 @@ class Trainer:
         )
 
     @torch.no_grad()
-    def validate(self, compute_loss) -> float:
+    def validate(self, compute_loss, data=None) -> float:
+        data = self.corpus.val_tokens if data is None else data
         self.model.eval()
         with self.autocast():
             losses = [
-                compute_loss(
-                    self.corpus.val_tokens[start : start + self.config.batch_size]
-                )[0].item()
-                for start in range(
-                    0, len(self.corpus.val_tokens), self.config.batch_size
-                )
+                compute_loss(data[start : start + self.config.batch_size])[0].item()
+                for start in range(0, len(data), self.config.batch_size)
             ]
         self.model.train()
         return sum(losses) / max(len(losses), 1)
@@ -412,6 +415,71 @@ class Trainer:
             for name, points in (("real", real), ("sampled", sampled))
         }
 
+    @torch.no_grad()
+    def preference_report(self, head=None, joint=False) -> dict:
+        self.model.eval()
+        with self.autocast():
+            margins, swapped = (
+                (
+                    torch.cat(
+                        [
+                            self.model.preference_margins(
+                                pairs[start : start + self.config.batch_size],
+                                head,
+                                joint,
+                            )
+                            for start in range(0, len(pairs), self.config.batch_size)
+                        ]
+                    )
+                    if pairs
+                    else None
+                )
+                for pairs in (
+                    self.preferences[1],
+                    [pair[::-1] for pair in self.preferences[1]] if joint else [],
+                )
+            )
+        self.model.train()
+        return {
+            "acc": (margins > 0).float().mean().item(),
+            "bt": F.softplus(-margins).mean().item(),
+            "margin_std": margins.std().item(),
+        } | ({"order_gap": (margins + swapped).abs().mean().item()} if joint else {})
+
+    @torch.no_grad()
+    def sample_report(self, heads, n=512) -> dict:
+        self.model.eval()
+        keep = self.model.max_len // 2
+        documents = self.corpus.val_tokens[:n]
+        with self.autocast():
+            written = self.model.generate(
+                [tokens[:keep] for tokens in documents],
+                self.config.temperature,
+                self.config.sampler_steps,
+                self.config.guidance,
+            )
+            report = {
+                f"{name}_{source}": self.model.value(rows, head).mean().item()
+                for name, head in heads.items()
+                for source, rows in (
+                    ("original", [tokens[: 2 * keep] for tokens in documents]),
+                    (
+                        "generated",
+                        [
+                            tokens[:keep] + new
+                            for tokens, new in zip(documents, written)
+                        ],
+                    ),
+                )
+            }
+        self.model.train()
+        texts = [self.corpus.decode_text(new) for new in written]
+        return report | {
+            "word_rate": self.corpus.word_rate(texts),
+            "repeat": self.corpus.repetition(texts),
+            "length": sum(map(len, written)) / len(written),
+        }
+
     def preview_reconstructions(self, n=2, label=""):
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
@@ -515,19 +583,28 @@ class Trainer:
         print(f"entropy threshold: {self.teacher.entropy_threshold:.4f}")
         self.preview_patches()
 
+    def restore(self, path, redo) -> bool:
+        if not os.path.exists(path):
+            return False
+        print(f"loading {path} (delete it to {redo})")
+        self.model.load_state_dict(
+            torch.load(path, map_location=self.config.device), strict=False
+        )
+        return True
+
+    def save_phase(self, phase, path):
+        selected = {id(p) for p in self.model.phase_parameters(phase)}
+        torch.save(
+            {
+                name: p.detach()
+                for name, p in self.model.named_parameters()
+                if id(p) in selected
+            },
+            path,
+        )
+
     def pretrain_clusters(self):
-        if os.path.exists(self.config.cluster_checkpoint):
-            print(
-                f"loading {self.config.cluster_checkpoint} "
-                "(delete it to redo cluster pretraining)"
-            )
-            self.model.load_state_dict(
-                torch.load(
-                    self.config.cluster_checkpoint, map_location=self.config.device
-                ),
-                strict=False,
-            )
-        else:
+        if not self.restore(self.config.cluster_checkpoint, "redo cluster pretraining"):
             self.train_teacher()
             for name in ("embed_tokens", "pos_embed"):
                 getattr(self.model, name).load_state_dict(
@@ -540,29 +617,12 @@ class Trainer:
                 self.cluster_steps,
                 self.config.cluster_lr,
             )
-            cluster_ids = {id(p) for p in self.model.phase_parameters("clusters")}
-            torch.save(
-                {
-                    name: p.detach()
-                    for name, p in self.model.named_parameters()
-                    if id(p) in cluster_ids
-                },
-                self.config.cluster_checkpoint,
-            )
+            self.save_phase("clusters", self.config.cluster_checkpoint)
             print(f"Cluster val loss: {self.validate(self.cluster_loss):.4f}")
             self.preview_concepts(label="after cluster pretraining")
 
     def train_autoencoder(self):
-        if os.path.exists(self.config.ae_checkpoint):
-            print(
-                f"loading {self.config.ae_checkpoint} "
-                "(delete it to retrain the autoencoder)"
-            )
-            self.model.load_state_dict(
-                torch.load(self.config.ae_checkpoint, map_location=self.config.device),
-                strict=False,
-            )
-        else:
+        if not self.restore(self.config.ae_checkpoint, "retrain the autoencoder"):
             self.pretrain_clusters()
             self.run_phase(
                 "AE",
@@ -595,13 +655,15 @@ class Trainer:
         self.preview_reconstructions(label="after AE phase")
 
     def train_prior(self):
-        self.run_phase(
-            "Prior",
-            self.model.compute_prior_loss,
-            self.model.phase_parameters("prior"),
-            self.prior_steps,
-            self.config.prior_lr,
-        )
+        if not self.restore(self.config.prior_checkpoint, "retrain the prior"):
+            self.run_phase(
+                "Prior",
+                self.model.compute_prior_loss,
+                self.model.phase_parameters("prior"),
+                self.prior_steps,
+                self.config.prior_lr,
+            )
+            self.save_phase("prior", self.config.prior_checkpoint)
         print(f"Prior val loss: {self.validate(self.model.compute_prior_loss):.4f}")
         print(
             "continuation: "
@@ -611,9 +673,121 @@ class Trainer:
         print(f"manifold: {self.manifold_report()}")
         self.preview_samples(label="after prior phase")
 
+    def train_value(self):
+        if not self.restore(self.config.value_checkpoint, "retrain the value head"):
+            self.run_phase(
+                "Value",
+                self.model.compute_value_loss,
+                self.model.phase_parameters("value"),
+                self.value_steps,
+                self.config.value_lr,
+                keep_best=lambda: self.validate(
+                    self.model.compute_value_loss, self.preferences[1]
+                ),
+                data=self.preferences[0],
+            )
+            self.save_phase("value", self.config.value_checkpoint)
+        print(f"preferences: {self.preference_report()}")
+        print(f"value: {self.sample_report({'value': self.model.value_head})}")
+
+    def train_ranker(self):
+        if not self.restore(self.config.rank_checkpoint, "retrain the rank head"):
+            self.run_phase(
+                "Rank",
+                self.model.compute_rank_loss,
+                self.model.phase_parameters("rank"),
+                self.value_steps,
+                self.config.value_lr,
+                keep_best=lambda: self.validate(
+                    self.model.compute_rank_loss, self.preferences[1]
+                ),
+                data=self.preferences[0],
+            )
+            self.save_phase("rank", self.config.rank_checkpoint)
+        print(f"ranked preferences: {self.preference_report(joint=True)}")
+
+    def search_loss(self, batch, predecessor, reference, pairs):
+        comparisons, targets, stats = self.model.search(
+            [
+                self.model.strip(row)
+                for row in self.model.split_batch(
+                    batch[: self.config.search_roots], self.model.max_len // 2
+                )[0].tolist()
+            ],
+            predecessor,
+            self.config.search_branches,
+            self.config.search_depth,
+            self.config.search_simulations,
+            self.config.search_exploration,
+            self.config.sampler_steps,
+            self.config.guidance,
+        )
+        contexts, better, worse = zip(
+            *random.sample(comparisons, min(len(comparisons), self.config.batch_size))
+        )
+        errors, _, fixed = self.model.flow_errors(
+            self.model._prepare_batch(contexts * 2, add_eos=False),
+            self.model._prepare_batch(better + worse),
+            reference,
+            paired=True,
+        )
+        gap = errors - fixed
+        logits = -self.config.search_beta * (
+            gap[: len(contexts)] - gap[len(contexts) :]
+        )
+        choice = F.softplus(-logits).mean()
+        texts, values = zip(*targets)
+        fit = (
+            (self.model.value(texts) - torch.tensor(values, device=errors.device))
+            .pow(2)
+            .mean()
+        )
+        anchor, _ = self.model.compute_prior_loss(batch)
+        preference, metrics = self.model.compute_value_loss(next(pairs))
+        return choice + fit + self.config.search_anchor * (anchor + preference), (
+            stats
+            | {
+                "dpo": choice.item(),
+                "won": (logits > 0).float().mean().item(),
+                "fit": fit.item(),
+                "acc": metrics["acc"],
+            }
+        )
+
+    def train_search(self):
+        reward = copy.deepcopy(self.model.value_head).requires_grad_(False)
+        predecessor = copy.deepcopy(reward)
+        reference = copy.deepcopy(self.model).requires_grad_(False)
+        pairs = self.batches(self.preferences[0])
+        print(f"before search: {self.sample_report({'reward': reward})}")
+
+        def sync(step, _):
+            if step % self.config.value_sync == 0:
+                predecessor.load_state_dict(self.model.value_head.state_dict())
+
+        self.run_phase(
+            "Search",
+            lambda batch: self.search_loss(batch, predecessor, reference, pairs),
+            self.model.phase_parameters("prior") + self.model.phase_parameters("value"),
+            self.config.search_iterations,
+            self.config.search_lr,
+            on_step=sync,
+            ramped={id(p) for p in self.model.phase_parameters("value")},
+            ramp_scale=self.config.value_lr / self.config.search_lr,
+        )
+        print(
+            "after search: "
+            f"{self.sample_report({'reward': reward, 'value': self.model.value_head})}"
+        )
+        print(f"preferences: {self.preference_report()}")
+        self.preview_samples(label="after search")
+
     def train(self):
         self.train_autoencoder()
         self.train_prior()
+        self.train_value()
+        self.train_ranker()
+        self.train_search()
 
     def report(self):
         print(f"latent: {self.latent_report()}")
