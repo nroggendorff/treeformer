@@ -250,32 +250,30 @@ class Trainer:
         context_ids, target_ids = self.model.split_batch(
             self.corpus.val_tokens[:n], keep
         )
-        prefix_lengths = [len(self.model.strip(row)) for row in context_ids.tolist()]
-        sources = [
-            ("original", [self.model.strip(row) for row in target_ids.tolist()]),
-            ("reconstructed", self.model.readout(*self.model.latents(target_ids))),
-        ] + (
-            [
-                (
-                    "generated",
-                    self.model.readout(
-                        *self.model.continue_slots(
-                            context_ids, self.config.sampler_steps, self.config.guidance
-                        )
-                    ),
+        prefixes = [self.model.strip(row) for row in context_ids.tolist()]
+        continuations = {
+            name: [row[len(prefix) :] for row, prefix in zip(rows, prefixes)]
+            for name, rows in (
+                ("original", [self.model.strip(row) for row in target_ids.tolist()]),
+                ("reconstructed", self.model.readout(*self.model.latents(target_ids))),
+            )
+        } | (
+            {
+                name: self.model.generate(
+                    prefixes,
+                    self.config.temperature,
+                    self.config.sampler_steps,
+                    self.config.guidance,
+                    snap=snap,
                 )
-            ]
+                for name, snap in (("generated", True), ("unsnapped", False))
+            }
             if sampled
-            else []
+            else {}
         )
         rates = {
-            name: self.corpus.word_rate(
-                [
-                    self.corpus.decode_text(row[length:])
-                    for row, length in zip(rows, prefix_lengths)
-                ]
-            )
-            for name, rows in sources
+            name: self.corpus.word_rate([self.corpus.decode_text(row) for row in rows])
+            for name, rows in continuations.items()
         }
         self.model.train()
         return rates
@@ -451,22 +449,13 @@ class Trainer:
         self.model.eval()
         keep = self.model.max_len // 2
         documents = self.corpus.val_tokens[:n]
+        prompts = [tokens[:keep] for tokens in documents]
         with self.autocast():
             written = self.model.generate(
-                [tokens[:keep] for tokens in documents],
+                prompts,
                 self.config.temperature,
                 self.config.sampler_steps,
                 self.config.guidance,
-            )
-            nll = self.teacher.surprisal(
-                self.model._prepare_batch(
-                    [tokens[:keep] + new for tokens, new in zip(documents, written)],
-                    add_eos=False,
-                ),
-                torch.tensor(
-                    [len(tokens[:keep]) for tokens in documents],
-                    device=self.config.device,
-                ),
             )
             report = {
                 f"{name}_{source}": self.model.value(rows, head).mean().item()
@@ -476,8 +465,8 @@ class Trainer:
                     (
                         "generated",
                         [
-                            tokens[:keep] + new
-                            for tokens, new in zip(documents, written)
+                            self.model.trim(prompt) + new
+                            for prompt, new in zip(prompts, written)
                         ],
                     ),
                 )
@@ -485,7 +474,6 @@ class Trainer:
         self.model.train()
         texts = [self.corpus.decode_text(new) for new in written]
         return report | {
-            "nll": nll.mean().item(),
             "word_rate": self.corpus.word_rate(texts),
             "repeat": self.corpus.repetition(texts),
             "length": sum(map(len, written)) / len(written),
@@ -503,22 +491,19 @@ class Trainer:
 
     def preview_samples(self, n=2, label=""):
         keep = self.model.max_len // 2
-        self.model.eval()
-        with torch.no_grad():
-            windows = self.model.readout(
-                *self.model.continue_slots(
-                    self.model._prepare_batch(
-                        [t[:keep] for t in self.corpus.val_tokens[:n]], add_eos=False
-                    ),
-                    self.config.sampler_steps,
-                    self.config.guidance,
-                )
+        prompts = [tokens[:keep] for tokens in self.corpus.val_tokens[:n]]
+        with self.autocast():
+            written = self.model.generate(
+                prompts,
+                self.config.temperature,
+                self.config.sampler_steps,
+                self.config.guidance,
             )
-        self.model.train()
-        for tokens, ids in zip(self.corpus.val_tokens[:n], windows):
-            print(f"[{label}] given: {self.corpus.decode_text(tokens[:keep])!r}")
-            print(f"[{label}] copy:  {self.corpus.decode_text(ids[:keep])!r}")
-            print(f"[{label}] new:   {self.corpus.decode_text(ids[keep:])!r}")
+        for prompt, new in zip(prompts, written):
+            print(
+                f"[{label}] given: {self.corpus.decode_text(self.model.trim(prompt))!r}"
+            )
+            print(f"[{label}] new:   {self.corpus.decode_text(new)!r}")
 
     def print_groups(self, label, input_ids, groups):
         for ids, labels in zip(input_ids.tolist(), groups.tolist()):
@@ -655,6 +640,9 @@ class Trainer:
                 self.corpus.train_tokens, self.config.batch_size
             )
             torch.save(self.model.state_dict(), self.config.ae_checkpoint)
+        self.model.fit_bank(
+            self.corpus.train_tokens, self.config.batch_size, self.config.bank_windows
+        )
 
         print(f"AE val loss: {self.validate(self.model.compute_ae_loss):.4f}")
         print(f"tolerance: {self.model.tolerance_curve(self.corpus.val_tokens[:256])}")
@@ -724,13 +712,11 @@ class Trainer:
                 )[0].tolist()
             ],
             predecessor,
-            self.teacher,
             self.config.search_branches,
             self.config.search_depth,
             self.config.search_simulations,
             self.config.search_exploration,
-            self.config.search_fluency,
-            self.config.sampler_steps,
+            self.config.search_steps,
             self.config.guidance,
         )
         contexts, better, worse = zip(
@@ -803,8 +789,6 @@ class Trainer:
 
     def train(self):
         self.train_autoencoder()
-        if not self.teacher.entropy_threshold:
-            self.train_teacher()
         self.train_prior()
         self.train_value()
         self.train_ranker()
@@ -852,7 +836,8 @@ class Trainer:
             1,
         ):
             print(
-                f"{i}. {self.corpus.decode_text(prefix)!r} -> {self.corpus.decode_text(ids)}"
+                f"{i}. {self.corpus.decode_text(self.model.trim(prefix))!r} -> "
+                f"{self.corpus.decode_text(ids)}"
             )
 
         print("extend() rolls the window forward:")

@@ -322,6 +322,7 @@ class Diffuser(nn.Module):
         value_windows: int,
         pad_id: int,
         eos_id: int,
+        boundary_ids: tuple[int, ...],
         value_free: bool = False,
     ):
         super().__init__()
@@ -332,7 +333,7 @@ class Diffuser(nn.Module):
         assert alignment in ("fixed", "ctc", "tree")
         assert alignment == "ctc" or decode_len == max_len
         assert alignment != "tree" or num_decoder_layers > math.log2(max_len)
-        self.pad_id, self.eos_id = pad_id, eos_id
+        self.pad_id, self.eos_id, self.boundary_ids = pad_id, eos_id, set(boundary_ids)
 
         self.kl_weight = 0.0
         self.ctc_weight = 1.0
@@ -419,6 +420,7 @@ class Diffuser(nn.Module):
 
         self.register_buffer("latent_mean", torch.zeros(latent_dim))
         self.register_buffer("latent_std", torch.ones(latent_dim))
+        self.register_buffer("bank", torch.zeros(0, latent_dim), persistent=False)
 
     def phase_parameters(self, phase: str) -> list[nn.Parameter]:
         prior_ids, cluster_ids, value_ids, rank_ids = (
@@ -1135,12 +1137,12 @@ class Diffuser(nn.Module):
         }
 
     @torch.no_grad()
-    def fit_latent_stats(self, token_lists, batch_size: int, limit: int = 8192) -> None:
+    def real_latents(self, token_lists, batch_size: int, limit: int) -> torch.Tensor:
         was_training = self.training
         self.eval()
         mus = torch.cat(
             [
-                mu[mask]
+                mu[mask].float()
                 for mu, mask in (
                     self.latents(
                         self._prepare_batch(token_lists[start : start + batch_size])
@@ -1149,9 +1151,46 @@ class Diffuser(nn.Module):
                 )
             ]
         )
+        self.train(was_training)
+        return mus
+
+    def fit_latent_stats(self, token_lists, batch_size: int, limit: int = 8192) -> None:
+        mus = self.real_latents(token_lists, batch_size, limit)
         self.latent_mean.copy_(mus.mean(dim=0))
         self.latent_std.copy_(mus.std(dim=0).clamp_min(1e-3))
-        self.train(was_training)
+
+    def fit_bank(self, token_lists, batch_size: int, limit: int) -> None:
+        self.bank = (
+            self.real_latents(token_lists, batch_size, limit) - self.latent_mean
+        ) / self.latent_std
+
+    @torch.no_grad()
+    def snap(
+        self, latents: torch.Tensor, mask: torch.Tensor, start: torch.Tensor
+    ) -> torch.Tensor:
+        new = mask & (torch.arange(mask.shape[1], device=mask.device) >= start)
+        nearest = torch.cat(
+            [
+                torch.cdist(chunk, self.bank).argmin(dim=1)
+                for chunk in (
+                    (latents[new].float() - self.latent_mean) / self.latent_std
+                ).split(1024)
+            ]
+        )
+        snapped = latents.clone()
+        snapped[new] = (self.bank[nearest] * self.latent_std + self.latent_mean).to(
+            latents.dtype
+        )
+        return snapped
+
+    def trim(self, tokens) -> list:
+        tokens = list(tokens)
+        return tokens[
+            : max(
+                (i + 1 for i, token in enumerate(tokens) if token in self.boundary_ids),
+                default=len(tokens),
+            )
+        ]
 
     def split_batch(self, token_lists, keep: int | None = None):
         windows = [
@@ -1400,7 +1439,7 @@ class Diffuser(nn.Module):
     ):
         for _ in range(rounds):
             prefixes = [
-                list(prefix) + written
+                self.trim(prefix) + written
                 for prefix, written in zip(
                     prefixes,
                     self.generate(prefixes, temperature, steps, guidance, keep),
@@ -1416,15 +1455,20 @@ class Diffuser(nn.Module):
         steps: int = 24,
         guidance: float = 1.5,
         keep: int | None = None,
+        snap: bool = True,
     ):
         was_training = self.training
         self.eval()
-        kept = [list(prefix)[-(keep or self.max_len // 2) :] for prefix in prefixes]
-        logits = self.decode(
-            *self.continue_slots(
-                self._prepare_batch(kept, add_eos=False), steps, guidance
+        kept = [
+            self.trim(prefix)[-(keep or self.max_len // 2) :] for prefix in prefixes
+        ]
+        prefix_ids = self._prepare_batch(kept, add_eos=False)
+        latents, mask = self.continue_slots(prefix_ids, steps, guidance)
+        if snap and len(self.bank):
+            latents = self.snap(
+                latents, mask, self.latents(prefix_ids)[1].sum(dim=1, keepdim=True)
             )
-        )
+        logits = self.decode(latents, mask)
 
         token_ids = (
             torch.multinomial(
@@ -1442,50 +1486,28 @@ class Diffuser(nn.Module):
         ]
 
     @torch.no_grad()
-    def judge(
-        self, texts, starts, head: nn.Module, teacher: "CharLM"
-    ) -> tuple[list, list]:
-        width = self.max_len - 1
-        return (
-            self.value(texts, head).tolist(),
-            teacher.surprisal(
-                self._prepare_batch([text[-width:] for text in texts], add_eos=False),
-                torch.tensor(
-                    [
-                        min(len(text), width) - len(text) + start
-                        for text, start in zip(texts, starts)
-                    ],
-                    device=self.latent_mean.device,
-                ),
-            ).tolist(),
-        )
-
-    @torch.no_grad()
     def search(
         self,
         prompts,
         head: nn.Module,
-        teacher: "CharLM",
         branches: int,
         depth: int,
         simulations: int,
         exploration: float,
-        fluency: float,
         steps: int = 24,
         guidance: float = 1.5,
     ) -> tuple[list, list, dict]:
         texts = [list(prompt) for prompt in prompts]
         roots, depths = list(range(len(texts))), [0] * len(texts)
         children = [[] for _ in texts]
-        judged, nll = self.judge(texts, [0] * len(texts), head, teacher)
-        own = [value - fluency * cost for value, cost in zip(judged, nll)]
-        visits, totals, backed = [1] * len(texts), list(own), list(judged)
+        judged = self.value(texts, head).tolist()
+        visits, totals = [1] * len(texts), list(judged)
 
         def expand(nodes):
             if not (sources := [node for node in nodes for _ in range(branches)]):
                 return
             grown = [
-                texts[node] + written
+                self.trim(texts[node]) + written
                 for node, written in zip(
                     sources,
                     self.generate(
@@ -1495,12 +1517,8 @@ class Diffuser(nn.Module):
                     ),
                 )
             ]
-            for node, text, value, cost in zip(
-                sources,
-                grown,
-                *self.judge(
-                    grown, [len(texts[node]) for node in sources], head, teacher
-                ),
+            for node, text, value in zip(
+                sources, grown, self.value(grown, head).tolist()
             ):
                 children[node].append(len(texts))
                 texts.append(text)
@@ -1508,14 +1526,11 @@ class Diffuser(nn.Module):
                 depths.append(depths[node] + 1)
                 children.append([])
                 judged.append(value)
-                nll.append(cost)
-                own.append(value - fluency * cost)
                 visits.append(0)
                 totals.append(0.0)
-                backed.append(0.0)
 
         def q(node):
-            return totals[node] / visits[node] if visits[node] else own[node]
+            return totals[node] / visits[node] if visits[node] else judged[node]
 
         def score(node, child, low, high):
             return (q(child) - low) / max(
@@ -1526,7 +1541,7 @@ class Diffuser(nn.Module):
         for _ in range(simulations):
             low, high = (
                 [
-                    reduce(value for value, r in zip(own, roots) if r == root)
+                    reduce(value for value, r in zip(judged, roots) if r == root)
                     for root in range(len(prompts))
                 ]
                 for reduce in (min, max)
@@ -1554,8 +1569,7 @@ class Diffuser(nn.Module):
             for path in paths:
                 for node in path:
                     visits[node] += 1
-                    totals[node] += own[path[-1]]
-                    backed[node] += judged[path[-1]]
+                    totals[node] += judged[path[-1]]
 
         keep = self.max_len // 2
         first = [child for root in range(len(prompts)) for child in children[root]]
@@ -1563,7 +1577,7 @@ class Diffuser(nn.Module):
             max(children[root], key=visits.__getitem__) for root in range(len(prompts))
         ]
         targets = [
-            (texts[node], (backed[node] - judged[node]) / (visits[node] - 1))
+            (texts[node], (totals[node] - judged[node]) / (visits[node] - 1))
             for node in range(len(texts))
             if visits[node] > 1
         ]
@@ -1575,22 +1589,21 @@ class Diffuser(nn.Module):
         return (
             [
                 (
-                    texts[node][-keep:],
+                    base[-keep:],
                     *(
-                        texts[node][-keep:] + texts[child][len(texts[node]) :]
+                        base[-keep:] + texts[child][len(base) :]
                         for child in (best, worst)
                     ),
                 )
                 for node, best, worst in ranked
                 if q(best) > q(worst)
+                for base in [self.trim(texts[node])]
             ],
             targets,
             {
                 "root": sum(judged[: len(prompts)]) / len(prompts),
                 "sample": sum(judged[child] for child in first) / len(first),
                 "chosen": sum(judged[child] for child in chosen) / len(chosen),
-                "nll": sum(nll[child] for child in first) / len(first),
-                "nll_chosen": sum(nll[child] for child in chosen) / len(chosen),
                 "target": sum(target for _, target in targets[: len(prompts)])
                 / len(prompts),
                 "nodes": len(texts) / len(prompts),
@@ -1646,20 +1659,6 @@ class CharLM(nn.Module):
         return F.pad(-(log_probs.exp() * log_probs).sum(dim=-1), (1, 0), value=math.inf)
 
     @torch.no_grad()
-    def surprisal(self, input_ids: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
-        targets = input_ids[:, 1:]
-        counted = (targets != self.pad_id) & (
-            torch.arange(1, input_ids.shape[1], device=input_ids.device)
-            >= starts.unsqueeze(1)
-        )
-        nll = F.cross_entropy(
-            self(input_ids)[:, :-1].float().mT, targets, reduction="none"
-        )
-        return ((nll * counted).sum(dim=1) / counted.sum(dim=1).clamp_min(1)).where(
-            counted.any(dim=1), math.log(self.lm_head.out_features)
-        )
-
-    @torch.no_grad()
     def patches(self, input_ids: torch.Tensor) -> torch.Tensor:
         return (self.entropy(input_ids) > self.entropy_threshold).cumsum(dim=1) - 1
 
@@ -1710,6 +1709,7 @@ def build_model(config, tokenizer) -> Diffuser:
         value_windows=config.value_windows,
         pad_id=tokenizer.pad_token_id,
         eos_id=tokenizer.eos_token_id,
+        boundary_ids=(tokenizer.convert_tokens_to_ids(" "), tokenizer.unk_token_id),
         value_free=config.value_free,
     ).to(config.device)
 

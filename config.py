@@ -63,11 +63,12 @@ class Config:
     fork_temperature: float = 0.1
     concept_cost: float = 1.5
 
-    sampler_steps: int = 24
+    sampler_steps: int = 48
     guidance: float = 1.5
     churn: float = 1.0
     sampler_warp: float = 0.9
     temperature: float = 0.0
+    bank_windows: int = 4096
 
     value_dataset: str = "stanfordnlp/SHP"
     value_examples: int = 400000
@@ -81,7 +82,7 @@ class Config:
     search_depth: int = 3
     search_simulations: int = 8
     search_exploration: float = 1.25
-    search_fluency: float = 1.0
+    search_steps: int = 24
     search_lr: float = 5e-5
     search_anchor: float = 1.0
     search_beta: float = 500.0
