@@ -66,6 +66,7 @@ class Config:
     sampler_steps: int = 24
     guidance: float = 1.5
     churn: float = 1.0
+    sampler_warp: float = 0.9
     temperature: float = 0.0
 
     value_dataset: str = "stanfordnlp/SHP"
@@ -80,9 +81,12 @@ class Config:
     search_depth: int = 3
     search_simulations: int = 8
     search_exploration: float = 1.25
+    search_fluency: float = 1.0
     search_lr: float = 5e-5
     search_anchor: float = 1.0
     search_beta: float = 500.0
+    search_dpo_weight: float = 0.04
+    search_pairs: int = 64
     value_sync: int = 25
 
     teacher_checkpoint: str = "teacher.pt"

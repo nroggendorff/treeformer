@@ -212,7 +212,7 @@ class Trainer:
         return sum(losses) / max(len(losses), 1)
 
     @torch.no_grad()
-    def alignment_report(self, n=64) -> dict:
+    def alignment_report(self, n=256) -> dict:
         self.model.eval()
         input_ids = self.model._prepare_batch(self.corpus.val_tokens[:n])
         mu, _, mask, spans = self.model.encode(input_ids)
@@ -458,6 +458,16 @@ class Trainer:
                 self.config.sampler_steps,
                 self.config.guidance,
             )
+            nll = self.teacher.surprisal(
+                self.model._prepare_batch(
+                    [tokens[:keep] + new for tokens, new in zip(documents, written)],
+                    add_eos=False,
+                ),
+                torch.tensor(
+                    [len(tokens[:keep]) for tokens in documents],
+                    device=self.config.device,
+                ),
+            )
             report = {
                 f"{name}_{source}": self.model.value(rows, head).mean().item()
                 for name, head in heads.items()
@@ -475,6 +485,7 @@ class Trainer:
         self.model.train()
         texts = [self.corpus.decode_text(new) for new in written]
         return report | {
+            "nll": nll.mean().item(),
             "word_rate": self.corpus.word_rate(texts),
             "repeat": self.corpus.repetition(texts),
             "length": sum(map(len, written)) / len(written),
@@ -646,9 +657,7 @@ class Trainer:
             torch.save(self.model.state_dict(), self.config.ae_checkpoint)
 
         print(f"AE val loss: {self.validate(self.model.compute_ae_loss):.4f}")
-        print(
-            f"tolerance: {self.model.tolerance_curve(self.corpus.val_tokens[:self.config.batch_size])}"
-        )
+        print(f"tolerance: {self.model.tolerance_curve(self.corpus.val_tokens[:256])}")
         print(f"word rate: {self.word_rates(sampled=False)}")
         print(f"alignment: {self.alignment_report()}")
         self.preview_concepts(label="after AE phase")
@@ -715,15 +724,17 @@ class Trainer:
                 )[0].tolist()
             ],
             predecessor,
+            self.teacher,
             self.config.search_branches,
             self.config.search_depth,
             self.config.search_simulations,
             self.config.search_exploration,
+            self.config.search_fluency,
             self.config.sampler_steps,
             self.config.guidance,
         )
         contexts, better, worse = zip(
-            *random.sample(comparisons, min(len(comparisons), self.config.batch_size))
+            *random.sample(comparisons, min(len(comparisons), self.config.search_pairs))
         )
         errors, _, fixed = self.model.flow_errors(
             self.model._prepare_batch(contexts * 2, add_eos=False),
@@ -744,14 +755,20 @@ class Trainer:
         )
         anchor, _ = self.model.compute_prior_loss(batch)
         preference, metrics = self.model.compute_value_loss(next(pairs))
-        return choice + fit + self.config.search_anchor * (anchor + preference), (
+        return (
+            self.config.search_dpo_weight * choice
+            + fit
+            + self.config.search_anchor * (anchor + preference),
             stats
             | {
                 "dpo": choice.item(),
                 "won": (logits > 0).float().mean().item(),
+                "gap_b": gap[: len(contexts)].mean().item(),
+                "gap_w": gap[len(contexts) :].mean().item(),
+                "anchor": anchor.item(),
                 "fit": fit.item(),
                 "acc": metrics["acc"],
-            }
+            },
         )
 
     def train_search(self):
@@ -760,6 +777,7 @@ class Trainer:
         reference = copy.deepcopy(self.model).requires_grad_(False)
         pairs = self.batches(self.preferences[0])
         print(f"before search: {self.sample_report({'reward': reward})}")
+        print(f"manifold: {self.manifold_report(n=256)}")
 
         def sync(step, _):
             if step % self.config.value_sync == 0:
@@ -779,11 +797,14 @@ class Trainer:
             "after search: "
             f"{self.sample_report({'reward': reward, 'value': self.model.value_head})}"
         )
+        print(f"manifold: {self.manifold_report(n=256)}")
         print(f"preferences: {self.preference_report()}")
         self.preview_samples(label="after search")
 
     def train(self):
         self.train_autoencoder()
+        if not self.teacher.entropy_threshold:
+            self.train_teacher()
         self.train_prior()
         self.train_value()
         self.train_ranker()

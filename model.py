@@ -392,6 +392,7 @@ class Diffuser(nn.Module):
         self.estimate_proj = nn.Linear(latent_dim + 1, prior_dim, bias=False)
         self.context_dropout = 0.1
         self.churn = 1.0
+        self.sampler_warp = 0.0
         self.prior_blocks = nn.ModuleList(
             TransformerBlock(
                 prior_dim,
@@ -806,8 +807,12 @@ class Diffuser(nn.Module):
             device=prefix_ids.device,
         )
         estimate = torch.zeros_like(latents).repeat(2, 1, 1)
-        for step in range(steps):
-            t, after = step / steps, (step + 1) / steps
+        grid = [
+            k / steps
+            + self.sampler_warp * math.sin(2 * math.pi * k / steps) / (2 * math.pi)
+            for k in range(steps + 1)
+        ]
+        for t, after in zip(grid, grid[1:]):
             velocity = self.prior_velocity(
                 latents.repeat(2, 1, 1),
                 torch.full(context.shape[:1], t, device=context.device),
@@ -1437,22 +1442,44 @@ class Diffuser(nn.Module):
         ]
 
     @torch.no_grad()
+    def judge(
+        self, texts, starts, head: nn.Module, teacher: "CharLM"
+    ) -> tuple[list, list]:
+        width = self.max_len - 1
+        return (
+            self.value(texts, head).tolist(),
+            teacher.surprisal(
+                self._prepare_batch([text[-width:] for text in texts], add_eos=False),
+                torch.tensor(
+                    [
+                        min(len(text), width) - len(text) + start
+                        for text, start in zip(texts, starts)
+                    ],
+                    device=self.latent_mean.device,
+                ),
+            ).tolist(),
+        )
+
+    @torch.no_grad()
     def search(
         self,
         prompts,
         head: nn.Module,
+        teacher: "CharLM",
         branches: int,
         depth: int,
         simulations: int,
         exploration: float,
+        fluency: float,
         steps: int = 24,
         guidance: float = 1.5,
     ) -> tuple[list, list, dict]:
         texts = [list(prompt) for prompt in prompts]
         roots, depths = list(range(len(texts))), [0] * len(texts)
         children = [[] for _ in texts]
-        own = self.value(texts, head).tolist()
-        visits, totals = [1] * len(texts), list(own)
+        judged, nll = self.judge(texts, [0] * len(texts), head, teacher)
+        own = [value - fluency * cost for value, cost in zip(judged, nll)]
+        visits, totals, backed = [1] * len(texts), list(own), list(judged)
 
         def expand(nodes):
             if not (sources := [node for node in nodes for _ in range(branches)]):
@@ -1468,17 +1495,24 @@ class Diffuser(nn.Module):
                     ),
                 )
             ]
-            for node, text, value in zip(
-                sources, grown, self.value(grown, head).tolist()
+            for node, text, value, cost in zip(
+                sources,
+                grown,
+                *self.judge(
+                    grown, [len(texts[node]) for node in sources], head, teacher
+                ),
             ):
                 children[node].append(len(texts))
                 texts.append(text)
                 roots.append(roots[node])
                 depths.append(depths[node] + 1)
                 children.append([])
-                own.append(value)
+                judged.append(value)
+                nll.append(cost)
+                own.append(value - fluency * cost)
                 visits.append(0)
                 totals.append(0.0)
+                backed.append(0.0)
 
         def q(node):
             return totals[node] / visits[node] if visits[node] else own[node]
@@ -1521,6 +1555,7 @@ class Diffuser(nn.Module):
                 for node in path:
                     visits[node] += 1
                     totals[node] += own[path[-1]]
+                    backed[node] += judged[path[-1]]
 
         keep = self.max_len // 2
         first = [child for root in range(len(prompts)) for child in children[root]]
@@ -1528,7 +1563,7 @@ class Diffuser(nn.Module):
             max(children[root], key=visits.__getitem__) for root in range(len(prompts))
         ]
         targets = [
-            (texts[node], (totals[node] - own[node]) / (visits[node] - 1))
+            (texts[node], (backed[node] - judged[node]) / (visits[node] - 1))
             for node in range(len(texts))
             if visits[node] > 1
         ]
@@ -1551,9 +1586,11 @@ class Diffuser(nn.Module):
             ],
             targets,
             {
-                "root": sum(own[: len(prompts)]) / len(prompts),
-                "sample": sum(own[child] for child in first) / len(first),
-                "chosen": sum(own[child] for child in chosen) / len(chosen),
+                "root": sum(judged[: len(prompts)]) / len(prompts),
+                "sample": sum(judged[child] for child in first) / len(first),
+                "chosen": sum(judged[child] for child in chosen) / len(chosen),
+                "nll": sum(nll[child] for child in first) / len(first),
+                "nll_chosen": sum(nll[child] for child in chosen) / len(chosen),
                 "target": sum(target for _, target in targets[: len(prompts)])
                 / len(prompts),
                 "nodes": len(texts) / len(prompts),
@@ -1607,6 +1644,20 @@ class CharLM(nn.Module):
     def entropy(self, input_ids: torch.Tensor) -> torch.Tensor:
         log_probs = self(input_ids)[:, :-1].float().log_softmax(dim=-1)
         return F.pad(-(log_probs.exp() * log_probs).sum(dim=-1), (1, 0), value=math.inf)
+
+    @torch.no_grad()
+    def surprisal(self, input_ids: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
+        targets = input_ids[:, 1:]
+        counted = (targets != self.pad_id) & (
+            torch.arange(1, input_ids.shape[1], device=input_ids.device)
+            >= starts.unsqueeze(1)
+        )
+        nll = F.cross_entropy(
+            self(input_ids)[:, :-1].float().mT, targets, reduction="none"
+        )
+        return ((nll * counted).sum(dim=1) / counted.sum(dim=1).clamp_min(1)).where(
+            counted.any(dim=1), math.log(self.lm_head.out_features)
+        )
 
     @torch.no_grad()
     def patches(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1665,6 +1716,7 @@ def build_model(config, tokenizer) -> Diffuser:
     model.free_bits = config.free_bits
     model.context_dropout = config.context_dropout
     model.churn = config.churn
+    model.sampler_warp = config.sampler_warp
     model.cluster_metric = config.cluster_metric
     model.cluster_threshold = config.cluster_threshold
     model.cluster_temperature = config.cluster_temperature
