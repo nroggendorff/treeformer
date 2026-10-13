@@ -3,6 +3,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def zero_init_modulation(dim, num_chunks):
@@ -423,7 +424,7 @@ class Diffuser(nn.Module):
         self.register_buffer("bank", torch.zeros(0, latent_dim), persistent=False)
 
     def phase_parameters(self, phase: str) -> list[nn.Parameter]:
-        prior_ids, cluster_ids, value_ids, rank_ids = (
+        prior_ids, cluster_ids, latent_ids, value_ids, rank_ids = (
             {id(p) for module in modules for p in module.parameters()}
             for modules in (
                 (
@@ -441,6 +442,7 @@ class Diffuser(nn.Module):
                     self.encoder_blocks,
                     self.cluster_norm,
                 ),
+                (self.to_mu, self.to_logvar, self.span_embed),
                 (self.value_head,),
                 (self.rank_head,),
             )
@@ -450,12 +452,14 @@ class Diffuser(nn.Module):
             id(self.target_type),
             id(self.null_context),
         }
+        ae_ids = {id(p) for p in self.parameters()} - prior_ids - value_ids - rank_ids
         selected = {
             "prior": prior_ids,
             "clusters": cluster_ids,
             "value": value_ids,
             "rank": rank_ids,
-            "ae": {id(p) for p in self.parameters()} - prior_ids - value_ids - rank_ids,
+            "ae": ae_ids,
+            "decoder": ae_ids - cluster_ids - latent_ids,
         }[phase]
         return [p for p in self.parameters() if id(p) in selected]
 
@@ -768,6 +772,7 @@ class Diffuser(nn.Module):
         context: torch.Tensor,
         context_mask: torch.Tensor,
         estimate: torch.Tensor,
+        recompute: bool = False,
     ) -> torch.Tensor:
         c = self.prior_time(timestep_embedding(t * 1000, self.prior_dim)).to(
             latents.dtype
@@ -783,7 +788,11 @@ class Diffuser(nn.Module):
         )
         keys = F.pad(context_mask, (0, latents.shape[1]), value=True)[:, None, None, :]
         for block in self.prior_blocks:
-            x = block(x, c, keys)
+            x = (
+                checkpoint(block, x, c, keys, use_reentrant=False)
+                if recompute
+                else block(x, c, keys)
+            )
         shift, scale = self.prior_final_modulation(c).chunk(2, dim=1)
         return self.prior_final_linear(
             modulate(self.prior_final_norm(x[:, context.shape[1] :]), shift, scale)
@@ -1072,19 +1081,9 @@ class Diffuser(nn.Module):
             for row in self.decode(latents, mask, spans).argmax(dim=-1).tolist()
         ]
 
-    def compute_ae_loss(self, token_lists):
-        input_ids = self._prepare_batch(token_lists)
-        e, real = self.embed_clusters(input_ids), input_ids != self.pad_id
-        index = self.assign(e, real)
-        mu, logvar, mask, spans = self.summarize(e, index, real)
-        distance = self.distance(e)
-        grouping, regroup = (
-            self.grouping_loss(e, index, input_ids, distance)
-            if self.training and self.grouping_weight > 0
-            else (mu.new_zeros(()), 0.0)
-        )
-        within, between = self.separation(distance, index, real)
-
+    def decoder_terms(
+        self, mu, logvar, mask, spans, input_ids
+    ) -> tuple[torch.Tensor, ...]:
         z = reparameterize(mu, logvar) if self.training else mu
         if self.training and self.decoder_noise > 0:
             z = z + self.decoder_noise * mu[mask].std(
@@ -1099,8 +1098,44 @@ class Diffuser(nn.Module):
             span_logits = self.span_head(torch.stack([mu, z]))[:, mask].float()
             layout = F.cross_entropy(span_logits.mT, (spans[mask] - 1).expand(2, -1))
             correct = span_logits[0].argmax(dim=-1) + 1 == spans[mask]
+            ordered = None
+        return (
+            logits,
+            self.reconstruction_loss(logits, input_ids),
+            layout,
+            correct,
+            ordered,
+        )
+
+    def compute_reconstruction_loss(self, token_lists) -> tuple[torch.Tensor, dict]:
+        input_ids = self._prepare_batch(token_lists)
+        with torch.no_grad():
+            mu, logvar, mask, spans = self.encode(input_ids)
+        _, ce, layout, correct, _ = self.decoder_terms(
+            mu, logvar, mask, spans, input_ids
+        )
+        return ce + layout * mask.sum(dim=1).float().mean() / self.max_len, {
+            "ce": ce.item(),
+            "span": correct.float().mean().item(),
+        }
+
+    def compute_ae_loss(self, token_lists):
+        input_ids = self._prepare_batch(token_lists)
+        e, real = self.embed_clusters(input_ids), input_ids != self.pad_id
+        index = self.assign(e, real)
+        mu, logvar, mask, spans = self.summarize(e, index, real)
+        distance = self.distance(e)
+        grouping, regroup = (
+            self.grouping_loss(e, index, input_ids, distance)
+            if self.training and self.grouping_weight > 0
+            else (mu.new_zeros(()), 0.0)
+        )
+        within, between = self.separation(distance, index, real)
+
+        logits, ce, layout, correct, ordered = self.decoder_terms(
+            mu, logvar, mask, spans, input_ids
+        )
         predictions = logits.argmax(dim=-1)
-        ce = self.reconstruction_loss(logits, input_ids)
         kl = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())[mask].mean(dim=0)
         concepts = mask.sum(dim=1).float().mean()
 
@@ -1224,6 +1259,7 @@ class Diffuser(nn.Module):
         window_ids: torch.Tensor,
         reference: "Diffuser | None" = None,
         paired: bool = False,
+        recompute: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         with torch.no_grad():
             latents, mask = self._normalized_latents(window_ids)
@@ -1273,7 +1309,7 @@ class Diffuser(nn.Module):
             ).to(x.dtype)
         errors = (
             (
-                self.prior_velocity(x, t, context, context_mask, estimate)
+                self.prior_velocity(x, t, context, context_mask, estimate, recompute)
                 - (target - noise)
             )
             .pow(2)
@@ -1496,7 +1532,7 @@ class Diffuser(nn.Module):
         exploration: float,
         steps: int = 24,
         guidance: float = 1.5,
-    ) -> tuple[list, list, dict]:
+    ) -> tuple[list, list, dict, list]:
         texts = [list(prompt) for prompt in prompts]
         roots, depths = list(range(len(texts))), [0] * len(texts)
         children = [[] for _ in texts]
@@ -1608,6 +1644,7 @@ class Diffuser(nn.Module):
                 / len(prompts),
                 "nodes": len(texts) / len(prompts),
             },
+            [texts[node] for node in chosen],
         )
 
 
@@ -1714,6 +1751,7 @@ def build_model(config, tokenizer) -> Diffuser:
     ).to(config.device)
 
     model.free_bits = config.free_bits
+    model.decoder_noise = config.decoder_noise
     model.context_dropout = config.context_dropout
     model.churn = config.churn
     model.sampler_warp = config.sampler_warp

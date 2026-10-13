@@ -72,8 +72,12 @@ class Trainer:
             math.ceil(len(preferences[0]) / config.batch_size) * config.value_epochs
         )
 
-    def schedule(self, total_steps):
-        warmup = min(self.config.warmup_steps, total_steps // 10)
+    def schedule(self, total_steps, warmup=None):
+        warmup = (
+            min(self.config.warmup_steps, total_steps // 10)
+            if warmup is None
+            else warmup
+        )
         return lambda step: (
             (step + 1) / warmup
             if step < warmup
@@ -83,15 +87,14 @@ class Trainer:
             * (1 + math.cos(math.pi * (step - warmup) / max(total_steps - warmup, 1)))
         )
 
-    def batches(self, data=None):
+    def batches(self, data=None, size=None):
         data = self.corpus.train_tokens if data is None else data
+        size = size or self.config.batch_size
         order = list(range(len(data)))
         while True:
             random.shuffle(order)
-            for start in range(0, len(order), self.config.batch_size):
-                if batch := [
-                    data[i] for i in order[start : start + self.config.batch_size]
-                ]:
+            for start in range(0, len(order), size):
+                if batch := [data[i] for i in order[start : start + size]]:
                     yield batch
 
     def autocast(self):
@@ -116,8 +119,10 @@ class Trainer:
         keep_best=None,
         keep_after=0.0,
         data=None,
+        batch_size=None,
+        warmup=None,
     ):
-        schedule = self.schedule(total_steps)
+        schedule = self.schedule(total_steps, warmup)
         ramped_schedule = lambda step: (
             schedule(step)
             * ramp_scale
@@ -151,7 +156,7 @@ class Trainer:
 
         self.model.train()
         bar = tqdm(
-            enumerate(itertools.islice(self.batches(data), total_steps)),
+            enumerate(itertools.islice(self.batches(data, batch_size), total_steps)),
             total=total_steps,
             desc=name,
         )
@@ -703,14 +708,9 @@ class Trainer:
             self.save_phase("rank", self.config.rank_checkpoint)
         print(f"ranked preferences: {self.preference_report(joint=True)}")
 
-    def search_loss(self, batch, predecessor, reference, pairs):
-        comparisons, targets, stats = self.model.search(
-            [
-                self.model.strip(row)
-                for row in self.model.split_batch(
-                    batch[: self.config.search_roots], self.model.max_len // 2
-                )[0].tolist()
-            ],
+    def search_loss(self, prompts, batch, predecessor, reference, pairs):
+        comparisons, targets, stats, chosen = self.model.search(
+            prompts,
             predecessor,
             self.config.search_branches,
             self.config.search_depth,
@@ -727,6 +727,7 @@ class Trainer:
             self.model._prepare_batch(better + worse),
             reference,
             paired=True,
+            recompute=True,
         )
         gap = errors - fixed
         logits = -self.config.search_beta * (
@@ -755,29 +756,101 @@ class Trainer:
                 "fit": fit.item(),
                 "acc": metrics["acc"],
             },
+            chosen,
         )
 
-    def train_search(self):
-        reward = copy.deepcopy(self.model.value_head).requires_grad_(False)
-        predecessor = copy.deepcopy(reward)
+    def run_search(
+        self,
+        name,
+        compute_loss,
+        phases,
+        total_steps,
+        data=None,
+        batch_size=None,
+        warmup=None,
+    ):
+        predecessor = copy.deepcopy(self.model.value_head).requires_grad_(False)
         reference = copy.deepcopy(self.model).requires_grad_(False)
         pairs = self.batches(self.preferences[0])
-        print(f"before search: {self.sample_report({'reward': reward})}")
-        print(f"manifold: {self.manifold_report(n=256)}")
 
         def sync(step, _):
             if step % self.config.value_sync == 0:
                 predecessor.load_state_dict(self.model.value_head.state_dict())
 
         self.run_phase(
-            "Search",
-            lambda batch: self.search_loss(batch, predecessor, reference, pairs),
-            self.model.phase_parameters("prior") + self.model.phase_parameters("value"),
-            self.config.search_iterations,
+            name,
+            lambda batch: compute_loss(batch, predecessor, reference, pairs),
+            [p for phase in phases for p in self.model.phase_parameters(phase)],
+            total_steps,
             self.config.search_lr,
             on_step=sync,
             ramped={id(p) for p in self.model.phase_parameters("value")},
             ramp_scale=self.config.value_lr / self.config.search_lr,
+            data=data,
+            batch_size=batch_size,
+            warmup=warmup,
+        )
+
+    def infer(self, prompts, rounds: int = 1) -> list:
+        texts = [list(prompt) for prompt in prompts]
+        width = self.model.max_len - 1
+        windows = [
+            [
+                text[start : start + width]
+                for start in range(0, max(len(text), 1), width)
+            ]
+            for text in texts
+        ]
+        documents = self.batches()
+
+        def step(indices, predecessor, reference, pairs):
+            loss, metrics, chosen = self.search_loss(
+                [texts[i] for i in indices],
+                next(documents),
+                predecessor,
+                reference,
+                pairs,
+            )
+            given = [window for i in indices for window in windows[i]]
+            reconstruction, fit = self.model.compute_reconstruction_loss(
+                random.sample(given, min(len(given), self.config.batch_size))
+            )
+            for i, text in zip(indices, chosen):
+                texts[i] = text
+            return loss + reconstruction, metrics | {"recon": fit["ce"]}
+
+        steps = rounds * math.ceil(len(texts) / self.config.search_roots)
+        self.run_search(
+            "Inference",
+            step,
+            ("decoder", "prior", "value"),
+            steps,
+            list(range(len(texts))),
+            self.config.search_roots,
+            steps // 2,
+        )
+        return texts
+
+    def train_search(self):
+        reward = copy.deepcopy(self.model.value_head).requires_grad_(False)
+        print(f"before search: {self.sample_report({'reward': reward})}")
+        print(f"manifold: {self.manifold_report(n=256)}")
+        self.run_search(
+            "Search",
+            lambda batch, predecessor, reference, pairs: self.search_loss(
+                [
+                    self.model.strip(row)
+                    for row in self.model.split_batch(
+                        batch[: self.config.search_roots], self.model.max_len // 2
+                    )[0].tolist()
+                ],
+                batch,
+                predecessor,
+                reference,
+                pairs,
+            )[:2],
+            ("prior", "value"),
+            self.config.search_iterations,
         )
         print(
             "after search: "
@@ -851,4 +924,8 @@ class Trainer:
             ),
             1,
         ):
+            print(f"{i}. {self.corpus.decode_text(tokens)}")
+
+        print("infer() searches, learns from the search and the prompt, and rolls:")
+        for i, tokens in enumerate(self.infer(prefixes[:2], 3), 1):
             print(f"{i}. {self.corpus.decode_text(tokens)}")
