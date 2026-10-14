@@ -1,6 +1,8 @@
 import collections
+import random
 import re
 import string
+import sys
 
 from datasets import load_dataset
 from tokenizers import Regex, Tokenizer, decoders
@@ -33,11 +35,15 @@ def build_tokenizer() -> PreTrainedTokenizerFast:
     return tokenizer
 
 
+def words(text) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
 class Corpus:
-    def __init__(self, tokenizer, train_tokens, val_tokens, known_words):
+    def __init__(self, tokenizer, train_tokens, val_tokens, known_words, known_pairs):
         self.tokenizer = tokenizer
         self.train_tokens, self.val_tokens = train_tokens, val_tokens
-        self.known_words = known_words
+        self.known_words, self.known_pairs = known_words, known_pairs
 
     def decode_text(self, ids) -> str:
         return (
@@ -48,16 +54,27 @@ class Corpus:
         )
 
     def word_rate(self, texts) -> float:
-        words = [
-            word for text in texts for word in re.findall(r"[a-z0-9]+", text.lower())
-        ]
-        return sum(word in self.known_words for word in words) / max(len(words), 1)
+        found = [word for text in texts for word in words(text)]
+        return sum(word in self.known_words for word in found) / max(len(found), 1)
 
     def repetition(self, texts) -> float:
-        words = [
-            found for text in texts if (found := re.findall(r"[a-z0-9]+", text.lower()))
+        rows = [found for text in texts if (found := words(text))]
+        return sum(1 - len(set(row)) / len(row) for row in rows) / max(len(rows), 1)
+
+    def pair_rate(self, rows) -> float:
+        pairs = [
+            pair
+            for row in rows
+            for pair in zip(row, row[1:])
+            if pair[0] in self.known_words and pair[1] in self.known_words
         ]
-        return sum(1 - len(set(row)) / len(row) for row in words) / max(len(words), 1)
+        return sum(pair in self.known_pairs for pair in pairs) / max(len(pairs), 1)
+
+    def word_order(self, texts) -> float:
+        rows, shuffler = [words(text) for text in texts], random.Random(0)
+        return self.pair_rate(rows) - self.pair_rate(
+            [shuffler.sample(row, len(row)) for row in rows]
+        )
 
 
 PREFERENCES = {
@@ -122,18 +139,24 @@ def load_corpus(config: Config) -> Corpus:
         for text in tqdm(texts, desc="Tokenizing")
     ]
     split = int((1 - config.val_fraction) * len(all_tokens))
+    known_words = {
+        word
+        for word, count in collections.Counter(
+            word for text in texts[: config.vocabulary_examples] for word in words(text)
+        ).items()
+        if count >= config.minimum_word_count
+    }
 
     return Corpus(
         tokenizer,
         all_tokens[:split],
         all_tokens[split:],
+        known_words,
         {
-            word
-            for word, count in collections.Counter(
-                word
-                for text in texts[: config.vocabulary_examples]
-                for word in re.findall(r"[a-z0-9]+", text.lower())
-            ).items()
-            if count >= config.minimum_word_count
+            (sys.intern(left), sys.intern(right))
+            for text in texts[: config.vocabulary_examples]
+            for row in [words(text)]
+            for left, right in zip(row, row[1:])
+            if left in known_words and right in known_words
         },
     )

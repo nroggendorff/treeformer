@@ -16,11 +16,14 @@ class Config:
     num_cluster_blocks: int = 8
     num_decoder_blocks: int = 12
     num_prior_blocks: int = 20
+    num_head_blocks: int = 4
     num_teacher_blocks: int = 8
     num_value_blocks: int = 4
     num_rank_blocks: int = 4
     value_windows: int = 4
     prior_dim: int = 384
+    head_dim: int = 512
+    prior_block: int = 4
     latent_dim: int = 64
     max_len: int = 128
     max_concepts: int = 64
@@ -64,6 +67,7 @@ class Config:
     concept_cost: float = 1.5
 
     sampler_steps: int = 48
+    prior_emit: int = 4
     guidance: float = 1.5
     churn: float = 1.0
     sampler_warp: float = 0.9

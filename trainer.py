@@ -276,12 +276,15 @@ class Trainer:
             if sampled
             else {}
         )
-        rates = {
-            name: self.corpus.word_rate([self.corpus.decode_text(row) for row in rows])
-            for name, rows in continuations.items()
-        }
         self.model.train()
-        return rates
+        return {
+            name: {
+                "word": self.corpus.word_rate(texts),
+                "order": self.corpus.word_order(texts),
+            }
+            for name, rows in continuations.items()
+            for texts in [[self.corpus.decode_text(row) for row in rows]]
+        }
 
     @torch.no_grad()
     def latent_report(self, n=512) -> dict:
@@ -480,6 +483,7 @@ class Trainer:
         texts = [self.corpus.decode_text(new) for new in written]
         return report | {
             "word_rate": self.corpus.word_rate(texts),
+            "word_order": self.corpus.word_order(texts),
             "repeat": self.corpus.repetition(texts),
             "length": sum(map(len, written)) / len(written),
         }
@@ -584,13 +588,24 @@ class Trainer:
         print(f"entropy threshold: {self.teacher.entropy_threshold:.4f}")
         self.preview_patches()
 
-    def restore(self, path, redo) -> bool:
+    def restore(self, path, redo, phase=None) -> bool:
         if not os.path.exists(path):
             return False
         print(f"loading {path} (delete it to {redo})")
-        self.model.load_state_dict(
-            torch.load(path, map_location=self.config.device), strict=False
+        missing = set(
+            self.model.load_state_dict(
+                torch.load(path, map_location=self.config.device), strict=False
+            ).missing_keys
         )
+        selected = (
+            {id(p) for p in self.model.phase_parameters(phase)} if phase else set()
+        )
+        stale = [
+            name
+            for name, p in self.model.named_parameters()
+            if id(p) in selected and name in missing
+        ]
+        assert not stale, f"{path} lacks {phase} parameters such as {stale[0]}"
         return True
 
     def save_phase(self, phase, path):
@@ -605,7 +620,9 @@ class Trainer:
         )
 
     def pretrain_clusters(self):
-        if not self.restore(self.config.cluster_checkpoint, "redo cluster pretraining"):
+        if not self.restore(
+            self.config.cluster_checkpoint, "redo cluster pretraining", "clusters"
+        ):
             self.train_teacher()
             for name in ("embed_tokens", "pos_embed"):
                 getattr(self.model, name).load_state_dict(
@@ -651,13 +668,13 @@ class Trainer:
 
         print(f"AE val loss: {self.validate(self.model.compute_ae_loss):.4f}")
         print(f"tolerance: {self.model.tolerance_curve(self.corpus.val_tokens[:256])}")
-        print(f"word rate: {self.word_rates(sampled=False)}")
+        print(f"words: {self.word_rates(sampled=False)}")
         print(f"alignment: {self.alignment_report()}")
         self.preview_concepts(label="after AE phase")
         self.preview_reconstructions(label="after AE phase")
 
     def train_prior(self):
-        if not self.restore(self.config.prior_checkpoint, "retrain the prior"):
+        if not self.restore(self.config.prior_checkpoint, "retrain the prior", "prior"):
             self.run_phase(
                 "Prior",
                 self.model.compute_prior_loss,
@@ -671,12 +688,14 @@ class Trainer:
             "continuation: "
             f"{self.model.continuation_report(self.corpus.val_tokens[:self.config.batch_size], self.config.sampler_steps, self.config.guidance)}"
         )
-        print(f"word rate: {self.word_rates()}")
+        print(f"words: {self.word_rates()}")
         print(f"manifold: {self.manifold_report()}")
         self.preview_samples(label="after prior phase")
 
     def train_value(self):
-        if not self.restore(self.config.value_checkpoint, "retrain the value head"):
+        if not self.restore(
+            self.config.value_checkpoint, "retrain the value head", "value"
+        ):
             self.run_phase(
                 "Value",
                 self.model.compute_value_loss,
@@ -693,7 +712,9 @@ class Trainer:
         print(f"value: {self.sample_report({'value': self.model.value_head})}")
 
     def train_ranker(self):
-        if not self.restore(self.config.rank_checkpoint, "retrain the rank head"):
+        if not self.restore(
+            self.config.rank_checkpoint, "retrain the rank head", "rank"
+        ):
             self.run_phase(
                 "Rank",
                 self.model.compute_rank_loss,
@@ -722,14 +743,14 @@ class Trainer:
         contexts, better, worse = zip(
             *random.sample(comparisons, min(len(comparisons), self.config.search_pairs))
         )
-        errors, _, fixed = self.model.flow_errors(
+        errors, weights, _, fixed = self.model.flow_errors(
             self.model._prepare_batch(contexts * 2, add_eos=False),
             self.model._prepare_batch(better + worse),
             reference,
             paired=True,
             recompute=True,
         )
-        gap = errors - fixed
+        gap = (errors - fixed) / weights.clamp_min(1)
         logits = -self.config.search_beta * (
             gap[: len(contexts)] - gap[len(contexts) :]
         )
@@ -889,9 +910,15 @@ class Trainer:
             self.model.churn = churn
             print(
                 f"  churn={churn:.1f}  manifold {self.manifold_report(n=256)}  "
-                f"word rate {self.word_rates()}"
+                f"words {self.word_rates()}"
             )
         self.model.churn = self.config.churn
+
+        print("concepts per trunk pass:")
+        for emit in range(1, self.model.prior_block + 1):
+            self.model.prior_emit = emit
+            print(f"  emit={emit}  words {self.word_rates()}")
+        self.model.prior_emit = self.config.prior_emit
 
         keep = self.model.max_len // 2
         prefixes = [tokens[:keep] for tokens in self.corpus.val_tokens[:4]]
