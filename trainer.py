@@ -422,6 +422,47 @@ class Trainer:
         }
 
     @torch.no_grad()
+    def memory_report(self, n=512) -> dict:
+        self.model.eval()
+        dropout, self.model.context_dropout = self.model.context_dropout, 0.0
+        count = self.model.prior_chunks
+        with torch.random.fork_rng(), self.autocast():
+            torch.manual_seed(0)
+            rows = [
+                chunks
+                for tokens in self.corpus.val_tokens[:n]
+                if len(chunks := self.model.chunks(tokens)) == count
+            ]
+            histories = {
+                "full": rows,
+                "previous": [row[-2:] for row in rows],
+                "none": [row[-1:] for row in rows],
+                "other": [
+                    other[:-1] + row[-1:]
+                    for row, other in zip(rows, rows[1:] + rows[:1])
+                ],
+            }
+            totals = {
+                name: [
+                    self.model.flow_errors(
+                        batch, [len(chunks) - 1 for chunks in batch]
+                    )[:2]
+                    for start in range(0, len(chunk_lists), self.config.batch_size)
+                    for batch in [chunk_lists[start : start + self.config.batch_size]]
+                ]
+                for name, chunk_lists in histories.items()
+            }
+        self.model.context_dropout = dropout
+        self.model.train()
+        return {
+            name: (
+                sum(errors.sum() for errors, _ in parts)
+                / sum(weights.sum() for _, weights in parts)
+            ).item()
+            for name, parts in totals.items()
+        } | {"windows": len(rows)}
+
+    @torch.no_grad()
     def preference_report(self, head=None, joint=False) -> dict:
         self.model.eval()
         with self.autocast():
@@ -688,6 +729,7 @@ class Trainer:
             "continuation: "
             f"{self.model.continuation_report(self.corpus.val_tokens[:self.config.batch_size], self.config.sampler_steps, self.config.guidance)}"
         )
+        print(f"memory: {self.memory_report()}")
         print(f"words: {self.word_rates()}")
         print(f"manifold: {self.manifold_report()}")
         self.preview_samples(label="after prior phase")
@@ -744,8 +786,11 @@ class Trainer:
             *random.sample(comparisons, min(len(comparisons), self.config.search_pairs))
         )
         errors, weights, _, fixed = self.model.flow_errors(
-            self.model._prepare_batch(contexts * 2, add_eos=False),
-            self.model._prepare_batch(better + worse),
+            [
+                list(context) + [new]
+                for context, new in zip(contexts * 2, better + worse)
+            ],
+            [len(context) for context in contexts] * 2,
             reference,
             paired=True,
             recompute=True,

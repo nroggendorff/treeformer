@@ -372,16 +372,21 @@ class ConceptPrior(nn.Module):
         head_dim: int,
         num_head_layers: int,
         block: int,
+        memory_slots: int,
         value_free: bool = False,
     ):
         super().__init__()
-        self.context_proj, self.target_proj = (
-            nn.Linear(latent_dim, dim) for _ in range(2)
+        self.target_proj = nn.Linear(latent_dim, dim)
+        self.memory_proj, self.visible_proj = (nn.Linear(dim, dim) for _ in range(2))
+        nn.init.zeros_(self.visible_proj.weight)
+        nn.init.zeros_(self.visible_proj.bias)
+        self.memory, self.start = (
+            nn.Parameter(torch.randn(1, slots, dim) * 0.02)
+            for slots in (memory_slots, 1)
         )
-        self.context_type, self.target_type, self.start = (
+        self.query_type, self.visible_type, self.target_type = (
             nn.Parameter(torch.zeros(1, 1, dim)) for _ in range(3)
         )
-        nn.init.normal_(self.start, std=0.02)
         self.blocks = nn.ModuleList(
             TransformerBlock(dim, dim * 4, num_heads, value_free=value_free)
             for _ in range(num_layers)
@@ -392,35 +397,66 @@ class ConceptPrior(nn.Module):
             latent_dim, dim, head_dim, num_heads, num_head_layers, block, value_free
         )
 
+    def initial(self, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.memory.expand(batch, -1, -1), torch.ones(
+            batch, self.memory.shape[1], dtype=torch.bool, device=self.memory.device
+        )
+
     def forward(
         self,
-        context: torch.Tensor,
-        context_mask: torch.Tensor,
+        state: torch.Tensor,
+        state_mask: torch.Tensor,
         targets: torch.Tensor,
+        target_mask: torch.Tensor,
+        blind: torch.Tensor | None = None,
         recompute: bool = False,
-    ) -> torch.Tensor:
-        batch, width = context_mask.shape
-        steps = targets.shape[1] + 1
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, width = state_mask.shape
+        slots, steps = self.memory.shape[1], targets.shape[1] + 1
         x = torch.cat(
             [
-                self.context_proj(context) + self.context_type,
+                state,
                 self.start.expand(batch, -1, -1),
                 self.target_proj(targets) + self.target_type,
+                state[:, :slots] + self.query_type,
             ],
             dim=1,
         )
-        index = torch.arange(width + steps, device=x.device)
+        index = torch.arange(x.shape[1], device=x.device)
+        kind = (index >= width).long() + (index >= width + steps).long()
+        row, key = kind.unsqueeze(1), kind.unsqueeze(0)
+        blind = (
+            torch.zeros(batch, dtype=torch.bool, device=x.device)
+            if blind is None
+            else blind
+        )
         mask = (
             (
-                ((index.unsqueeze(1) >= index) | (index < width))
-                & F.pad(context_mask, (0, steps), value=True).unsqueeze(1)
+                ((key == 0) & (row != 1))
+                | ((key == 0) & (row == 1) & ~blind.view(-1, 1, 1))
+                | (
+                    (key == 1)
+                    & (row != 0)
+                    & ((index.unsqueeze(1) >= index) | (row == 2))
+                )
+                | ((key == 2) & (row == 2))
             )
-            | torch.eye(width + steps, dtype=torch.bool, device=x.device)
+            & torch.cat(
+                [
+                    state_mask,
+                    F.pad(target_mask, (1, 0), value=True),
+                    state_mask[:, :slots],
+                ],
+                dim=1,
+            ).unsqueeze(1)
+            | torch.eye(x.shape[1], dtype=torch.bool, device=x.device)
         ).unsqueeze(1)
+        filled = state_mask.sum(dim=1, keepdim=True)
         positions = torch.cat(
             [
                 index[:width].expand(batch, -1),
-                context_mask.sum(dim=1, keepdim=True) + index[:steps],
+                filled + index[:steps],
+                filled + target_mask.sum(dim=1, keepdim=True) + 1 + index[:slots],
             ],
             dim=1,
         )
@@ -430,7 +466,21 @@ class ConceptPrior(nn.Module):
                 if recompute
                 else block(x, attn_mask=mask, positions=positions)
             )
-        return self.norm(x[:, width:])
+        x = self.norm(x)
+        hidden = x[:, width : width + steps]
+        return (
+            hidden,
+            torch.cat(
+                [
+                    self.memory_proj(x[:, width + steps :]).float(),
+                    self.target_proj(targets)
+                    + self.visible_proj(hidden[:, 1:])
+                    + self.visible_type,
+                ],
+                dim=1,
+            ),
+            torch.cat([state_mask[:, :slots], target_mask], dim=1),
+        )
 
 
 class Diffuser(nn.Module):
@@ -452,6 +502,8 @@ class Diffuser(nn.Module):
         head_dim: int,
         num_head_layers: int,
         prior_block: int,
+        memory_slots: int,
+        prior_chunks: int,
         num_value_layers: int,
         num_rank_layers: int,
         value_windows: int,
@@ -463,6 +515,7 @@ class Diffuser(nn.Module):
         super().__init__()
         self.latent_dim, self.prior_dim = latent_dim, prior_dim
         self.prior_block, self.prior_emit = prior_block, prior_block
+        self.prior_chunks = prior_chunks
         self.max_len, self.max_concepts = max_len, max_concepts
         self.value_windows = value_windows
         self.decode_len, self.alignment = decode_len, alignment
@@ -470,6 +523,7 @@ class Diffuser(nn.Module):
         assert alignment == "ctc" or decode_len == max_len
         assert alignment != "tree" or num_decoder_layers > math.log2(max_len)
         self.pad_id, self.eos_id, self.boundary_ids = pad_id, eos_id, set(boundary_ids)
+        self.space_id = boundary_ids[0]
 
         self.kl_weight = 0.0
         self.ctc_weight = 1.0
@@ -527,6 +581,7 @@ class Diffuser(nn.Module):
             head_dim,
             num_head_layers,
             prior_block,
+            memory_slots,
             value_free,
         )
 
@@ -918,21 +973,27 @@ class Diffuser(nn.Module):
         return x[:, : self.prior_emit]
 
     @torch.no_grad()
-    def continue_slots(
-        self, prefix_ids: torch.Tensor, steps: int = 24, guidance: float = 1.5
+    def sample_chunk(
+        self,
+        state: torch.Tensor,
+        state_mask: torch.Tensor,
+        steps: int,
+        guidance: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        context, context_mask = self._normalized_latents(prefix_ids)
-        width = max(int(context_mask.sum(dim=1).max()), 1)
-        context, context_mask = context[:, :width], context_mask[:, :width]
-        batch, limit = len(context), self.max_concepts - width
-        new = context.new_zeros(batch, 0, self.latent_dim)
-        count = torch.full((batch,), limit, device=context.device)
+        batch, limit = len(state), self.max_concepts // 2
+        new = state.new_zeros(batch, 0, self.latent_dim)
+        count = torch.full((batch,), limit, device=state.device)
+        blind = torch.arange(2 * batch, device=state.device) >= batch
         while new.shape[1] < limit:
             hidden = self.prior(
-                torch.cat([context, context]),
-                torch.cat([context_mask, torch.zeros_like(context_mask)]),
+                state.repeat(2, 1, 1),
+                state_mask.repeat(2, 1),
                 new.repeat(2, 1, 1),
-            )
+                torch.ones(
+                    2 * batch, new.shape[1], dtype=torch.bool, device=state.device
+                ),
+                blind,
+            )[0]
             stops = self.prior.stop(hidden[:batch]).squeeze(-1) > 0
             count = count.minimum(
                 torch.where(
@@ -944,23 +1005,278 @@ class Diffuser(nn.Module):
             new = torch.cat(
                 [new, self.sample_block(hidden[:, -1], steps, guidance)], dim=1
             )
-        start = context_mask.sum(dim=1, keepdim=True)
-        slots = torch.arange(self.max_concepts, device=new.device)
-        latents = torch.where(
-            (slots < start).unsqueeze(-1),
-            F.pad(context, (0, 0, 0, self.max_concepts - width)),
-            F.pad(new, (0, 0, 0, self.max_concepts)).gather(
+        width = max(int(count.max()), 1)
+        return (
+            F.pad(new, (0, 0, 0, width))[:, :width],
+            torch.arange(width, device=new.device) < count.unsqueeze(1),
+        )
+
+    @staticmethod
+    def compact(
+        state: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        width = int(mask.sum(dim=1).max())
+        return state[:, :width], mask[:, :width]
+
+    @staticmethod
+    def merge(keep, new, old) -> tuple[torch.Tensor, torch.Tensor]:
+        width = max(state.shape[1] for state, _ in (new, old))
+        (state, mask), (other, other_mask) = (
+            (F.pad(s, (0, 0, 0, width - s.shape[1])), F.pad(m, (0, width - m.shape[1])))
+            for s, m in (new, old)
+        )
+        return Diffuser.compact(
+            torch.where(keep.view(-1, 1, 1), state, other),
+            torch.where(keep.view(-1, 1), mask, other_mask),
+        )
+
+    def chunk(self, tokens) -> list[list]:
+        tokens, size, chunks, end = list(tokens), self.max_len // 2, [], len(tokens)
+        while end > 0:
+            start = next(
+                (
+                    s
+                    for s in range(max(end - size, 0), end)
+                    if s == 0 or tokens[s - 1] in self.boundary_ids
+                ),
+                end - size,
+            )
+            chunks.append(tokens[start:end])
+            end = start
+        return chunks[::-1]
+
+    def chunks(self, tokens) -> list[list]:
+        size = self.max_len // 2
+        offset = int(
+            torch.randint(max(len(tokens) - self.prior_chunks * size, 0) + 1, ())
+        )
+        window = list(tokens[offset : offset + (self.prior_chunks + 1) * size])
+        ends = [
+            i + 1 for i, token in enumerate(window) if token in self.boundary_ids
+        ] + [len(window)]
+        position = 0 if offset == 0 else ends[0]
+        limit, chunks = position + int(torch.randint(1, size + 1, ())), []
+        while position < len(window) and len(chunks) < self.prior_chunks:
+            end = max(
+                (e for e in ends if position < e <= limit),
+                default=min(next(e for e in ends if e > position), position + size),
+            )
+            chunks.append(window[position:end])
+            position, limit = end, end + size
+        return chunks
+
+    @torch.no_grad()
+    def encode_chunks(
+        self, chunk_lists
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        device = self.embed_tokens.weight.device
+        count = max(max(map(len, chunk_lists), default=0), 1)
+        present = torch.arange(count, device=device) < torch.tensor(
+            [len(chunks) for chunks in chunk_lists], device=device
+        ).unsqueeze(1)
+        if not (flat := [chunk for chunks in chunk_lists for chunk in chunks]):
+            return (
+                torch.zeros(len(chunk_lists), count, 1, self.latent_dim, device=device),
+                torch.zeros_like(present).unsqueeze(-1),
+                present,
+            )
+        latents, mask = self._normalized_latents(
+            self._prepare_batch(flat, add_eos=False)
+        )
+        width = max(int(mask.sum(dim=1).max()), 1)
+        index = present.flatten().nonzero().squeeze(1)
+        return (
+            latents.new_zeros(len(chunk_lists) * count, width, self.latent_dim)
+            .index_copy(0, index, latents[:, :width])
+            .view(len(chunk_lists), count, width, -1),
+            mask.new_zeros(len(chunk_lists) * count, width)
+            .index_copy(0, index, mask[:, :width])
+            .view(len(chunk_lists), count, width),
+            present,
+        )
+
+    def chain(
+        self,
+        latents: torch.Tensor,
+        mask: torch.Tensor,
+        present: torch.Tensor,
+        scored: torch.Tensor | None = None,
+        progress: torch.Tensor | None = None,
+        noise: torch.Tensor | None = None,
+        blind: torch.Tensor | None = None,
+        recompute: bool = False,
+    ) -> tuple[list, torch.Tensor, torch.Tensor]:
+        state, state_mask = self.prior.initial(len(present))
+        totals = [latents.new_zeros(len(present)) for _ in range(4)]
+        for k in range(present.shape[1]):
+            hidden, after, after_mask = self.prior(
+                state,
+                state_mask,
+                latents[:, k],
+                mask[:, k],
+                None if blind is None else blind[:, k],
+                recompute,
+            )
+            if progress is not None and bool(
+                (rows := present[:, k] & (scored <= k)).any()
+            ):
+                totals = [
+                    total + value * rows
+                    for total, value in zip(
+                        totals,
+                        self.block_errors(
+                            hidden,
+                            latents[:, k],
+                            mask[:, k] & rows.unsqueeze(1),
+                            progress[:, k],
+                            noise[:, k],
+                            recompute,
+                        ),
+                    )
+                ]
+            state, state_mask = self.merge(
+                present[:, k], (after, after_mask), (state, state_mask)
+            )
+        return totals, state, state_mask
+
+    @torch.no_grad()
+    def begin(self, chunk_lists) -> tuple[torch.Tensor, ...]:
+        latents, mask, present = self.encode_chunks(chunk_lists)
+        _, state, state_mask = self.chain(latents, mask, present)
+        rows = torch.arange(len(present), device=present.device)
+        last = (present.sum(dim=1) - 1).clamp_min(0)
+        return (
+            state,
+            state_mask,
+            latents[rows, last],
+            mask[rows, last] & present.any(dim=1, keepdim=True),
+        )
+
+    def split(self, thread) -> list:
+        return [
+            (state[mask], last[last_mask])
+            for state, mask, last, last_mask in zip(*thread)
+        ]
+
+    def join(self, rows) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            part
+            for sequences in zip(*rows)
+            for padded in [nn.utils.rnn.pad_sequence(list(sequences), batch_first=True)]
+            for part in (
+                padded,
+                torch.arange(padded.shape[1], device=padded.device)
+                < torch.tensor(
+                    [len(s) for s in sequences], device=padded.device
+                ).unsqueeze(1),
+            )
+        )
+
+    def pack(
+        self,
+        first: torch.Tensor,
+        first_mask: torch.Tensor,
+        second: torch.Tensor,
+        second_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        count = second_mask.sum(dim=1, keepdim=True)
+        have = first_mask.sum(dim=1, keepdim=True)
+        start = have.minimum(self.max_concepts - count)
+        slots = torch.arange(self.max_concepts, device=count.device)
+        first, second = (
+            latents.gather(
                 1,
-                (slots - start)
-                .clamp(min=0)
+                index.clamp(0, latents.shape[1] - 1)
                 .unsqueeze(-1)
                 .expand(-1, -1, self.latent_dim),
-            ),
+            )
+            for latents, index in (
+                (F.pad(first, (0, 0, 0, self.max_concepts)), slots + have - start),
+                (F.pad(second, (0, 0, 0, self.max_concepts)), slots - start),
+            )
         )
         return (
-            latents * self.latent_std + self.latent_mean,
-            slots < start + count.clamp(max=new.shape[1]).unsqueeze(1),
+            torch.where((slots < start).unsqueeze(-1), first, second),
+            slots < start + count,
+            start,
         )
+
+    @torch.no_grad()
+    def render(
+        self,
+        last: torch.Tensor,
+        last_mask: torch.Tensor,
+        new: torch.Tensor,
+        mask: torch.Tensor,
+        temperature: float = 0.0,
+    ) -> list:
+        latents, packed, start = self.pack(last, last_mask, new, mask)
+        latents = latents * self.latent_std + self.latent_mean
+        if self.alignment == "tree":
+            logits, keys, output, root, *_ = self.grow(latents, packed)
+            logits = self.sort_tree(logits, keys, output & (root >= start))
+            cut = [0] * len(latents)
+        else:
+            logits = self.decode(latents, packed)
+            cut = (
+                (
+                    self.predict_spans(latents, packed)
+                    * (torch.arange(packed.shape[1], device=packed.device) < start)
+                )
+                .sum(dim=1)
+                .tolist()
+            )
+        token_ids = (
+            torch.multinomial(
+                F.softmax(logits.float() / temperature, dim=-1).view(
+                    -1, logits.size(-1)
+                ),
+                1,
+            )
+            .view(logits.shape[:2])
+            .tolist()
+            if temperature > 0
+            else logits.argmax(dim=-1).tolist()
+        )
+        return [
+            (
+                written + [self.space_id]
+                if written and written[-1] not in self.boundary_ids
+                else written
+            )
+            for written in (self.collapse(ids)[c:] for ids, c in zip(token_ids, cut))
+        ]
+
+    @torch.no_grad()
+    def write(
+        self,
+        thread,
+        steps: int = 24,
+        guidance: float = 1.5,
+        temperature: float = 0.0,
+        snap: bool = True,
+    ) -> tuple[tuple, list]:
+        state, state_mask, last, last_mask = thread
+        new, mask = self.sample_chunk(state, state_mask, steps, guidance)
+        if snap and len(self.bank):
+            new = self.snap(new, mask)
+        return (
+            *self.compact(*self.prior(state, state_mask, new, mask)[1:]),
+            new,
+            mask,
+        ), self.render(last, last_mask, new, mask, temperature)
+
+    @torch.no_grad()
+    def continue_slots(
+        self, prefix_ids: torch.Tensor, steps: int = 24, guidance: float = 1.5
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        state, state_mask, last, last_mask = self.begin(
+            [self.chunk(self.strip(row)) for row in prefix_ids.tolist()]
+        )
+        latents, mask, _ = self.pack(
+            last, last_mask, *self.sample_chunk(state, state_mask, steps, guidance)
+        )
+        return latents * self.latent_std + self.latent_mean, mask
 
     def _prepare_batch(self, token_lists, add_eos: bool = True) -> torch.Tensor:
         input_ids = torch.full(
@@ -1312,22 +1628,18 @@ class Diffuser(nn.Module):
         ) / self.latent_std
 
     @torch.no_grad()
-    def snap(
-        self, latents: torch.Tensor, mask: torch.Tensor, start: torch.Tensor
-    ) -> torch.Tensor:
-        new = mask & (torch.arange(mask.shape[1], device=mask.device) >= start)
-        nearest = torch.cat(
-            [
-                torch.cdist(chunk, self.bank).argmin(dim=1)
-                for chunk in (
-                    (latents[new].float() - self.latent_mean) / self.latent_std
-                ).split(1024)
-            ]
-        )
+    def snap(self, latents: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if not bool(mask.any()):
+            return latents
         snapped = latents.clone()
-        snapped[new] = (self.bank[nearest] * self.latent_std + self.latent_mean).to(
-            latents.dtype
-        )
+        snapped[mask] = self.bank[
+            torch.cat(
+                [
+                    torch.cdist(chunk, self.bank).argmin(dim=1)
+                    for chunk in latents[mask].float().split(1024)
+                ]
+            )
+        ].to(latents.dtype)
         return snapped
 
     def trim(self, tokens) -> list:
@@ -1369,50 +1681,25 @@ class Diffuser(nn.Module):
             self._prepare_batch(windows),
         )
 
-    @torch.no_grad()
-    def prior_targets(
-        self, prefix_ids: torch.Tensor, window_ids: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        context, context_mask = self._normalized_latents(prefix_ids)
-        mu, _, mask, spans = self.encode(window_ids)
-        total = mask.sum(dim=1, keepdim=True)
-        first = (
-            (
-                spans.cumsum(dim=1) - spans
-                < (prefix_ids != self.pad_id).sum(dim=1, keepdim=True)
-            )
-            & mask
-        ).sum(dim=1, keepdim=True)
-        slots = first + torch.arange(
-            max(int((total - first).max()), 1), device=first.device
-        )
-        target_mask = slots < total
-        target = ((mu - self.latent_mean) / self.latent_std).gather(
-            1,
-            slots.clamp(max=self.max_concepts - 1)
-            .unsqueeze(-1)
-            .expand(-1, -1, self.latent_dim),
-        ) * target_mask.unsqueeze(-1)
-        width = max(int(context_mask.sum(dim=1).max()), 1)
-        return context[:, :width], context_mask[:, :width], target, target_mask
-
     def block_errors(
         self,
-        context: torch.Tensor,
-        context_mask: torch.Tensor,
+        hidden: torch.Tensor,
         target: torch.Tensor,
         target_mask: torch.Tensor,
         progress: torch.Tensor,
         noise: torch.Tensor,
         recompute: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        hidden = self.prior(context, context_mask, target, recompute)
+    ) -> tuple[torch.Tensor, ...]:
         count = target_mask.sum(dim=1, keepdim=True)
         steps = torch.arange(hidden.shape[1], device=hidden.device)
         live = steps <= count
-        stop = F.binary_cross_entropy_with_logits(
-            self.prior.stop(hidden).squeeze(-1).float()[live],
-            (steps == count)[live].float(),
+        stop = (
+            F.binary_cross_entropy_with_logits(
+                self.prior.stop(hidden).squeeze(-1).float(),
+                (steps == count).float(),
+                reduction="none",
+            )
+            * live
         )
         index = steps.unsqueeze(1) + torch.arange(self.prior_block, device=steps.device)
         y = F.pad(target, (0, 0, 0, self.prior_block))[:, index].unsqueeze(2)
@@ -1445,35 +1732,33 @@ class Diffuser(nn.Module):
                     weight.sum(dim=(1, 2)).to(target.dtype),
                 )
             ),
-            stop,
+            stop.sum(dim=1),
+            live.sum(dim=1).to(stop.dtype),
         )
 
     def flow_errors(
         self,
-        prefix_ids: torch.Tensor,
-        window_ids: torch.Tensor,
+        chunk_lists,
+        scored,
         reference: "Diffuser | None" = None,
         paired: bool = False,
         recompute: bool = False,
         samples: int = 2,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        context, context_mask, target, target_mask = self.prior_targets(
-            prefix_ids, window_ids
-        )
-        shape = (target.shape[1] + 1, samples)
+        latents, mask, present = self.encode_chunks(chunk_lists)
+        scored = torch.tensor(scored, device=present.device)
+        shape = (present.shape[1], latents.shape[2] + 1, samples)
 
         def draw(sample):
             if not paired:
-                return sample(len(target))
-            half = sample(len(target) // 2)
+                return sample(len(present))
+            half = sample(len(present) // 2)
             return torch.cat([half, half])
 
         def uniform(*size):
-            return torch.rand(*size, device=target.device)
+            return torch.rand(*size, device=present.device)
 
-        context_mask = context_mask & ~(
-            draw(lambda n: uniform(n, 1)) < self.context_dropout
-        )
+        blind = draw(lambda n: uniform(n, shape[0]) < self.context_dropout)
         gap = draw(
             lambda n: torch.where(
                 uniform(n, *shape) < 0.15,
@@ -1483,27 +1768,30 @@ class Diffuser(nn.Module):
         ).unsqueeze(-1)
         progress = (
             draw(lambda n: uniform(n, *shape, 1)) * (1 + (self.prior_block - 1) * gap)
-            - gap * torch.arange(self.prior_block, device=target.device)
+            - gap * torch.arange(self.prior_block, device=present.device)
         ).clamp(0, 1)
         noise = draw(
             lambda n: torch.randn(
-                n, *shape, self.prior_block, self.latent_dim, device=target.device
+                n, *shape, self.prior_block, self.latent_dim, device=present.device
             )
         )
-        errors, weights, stop = self.block_errors(
-            context, context_mask, target, target_mask, progress, noise, recompute
+        (errors, weights, stop, live), *_ = self.chain(
+            latents, mask, present, scored, progress, noise, blind, recompute
         )
+        stop = stop.sum() / live.sum().clamp_min(1)
         if reference is None:
             return errors, weights, stop, None
         with torch.no_grad():
-            fixed = reference.block_errors(
-                context, context_mask, target, target_mask, progress, noise
-            )[0]
+            fixed = reference.chain(
+                latents, mask, present, scored, progress, noise, blind
+            )[0][0]
         return errors, weights, stop, fixed
 
     def compute_prior_loss(self, token_lists) -> tuple[torch.Tensor, dict]:
         errors, weights, stop, _ = self.flow_errors(
-            *self.split_batch(token_lists, trim=True)
+            [self.chunks(tokens) for tokens in token_lists],
+            [0] * len(token_lists),
+            recompute=True,
         )
         flow = errors.sum() / weights.sum().clamp_min(1)
         return flow + stop, {"flow": flow.item(), "stop": stop.item()}
@@ -1646,17 +1934,16 @@ class Diffuser(nn.Module):
         temperature: float = 0.0,
         steps: int = 24,
         guidance: float = 1.5,
-        keep: int | None = None,
     ):
+        was_training = self.training
+        self.eval()
+        texts = [self.trim(prefix) for prefix in prefixes]
+        thread = self.begin([self.chunk(text) for text in texts])
         for _ in range(rounds):
-            prefixes = [
-                self.trim(prefix) + written
-                for prefix, written in zip(
-                    prefixes,
-                    self.generate(prefixes, temperature, steps, guidance, keep),
-                )
-            ]
-        return prefixes
+            thread, written = self.write(thread, steps, guidance, temperature)
+            texts = [text + new for text, new in zip(texts, written)]
+        self.train(was_training)
+        return texts
 
     @torch.no_grad()
     def generate(
@@ -1665,40 +1952,19 @@ class Diffuser(nn.Module):
         temperature: float = 0.0,
         steps: int = 24,
         guidance: float = 1.5,
-        keep: int | None = None,
         snap: bool = True,
     ):
         was_training = self.training
         self.eval()
-        kept = [
-            self.trim(prefix)[-(keep or self.max_len // 2) :] for prefix in prefixes
-        ]
-        prefix_ids = self._prepare_batch(kept, add_eos=False)
-        start = self.latents(prefix_ids)[1].sum(dim=1, keepdim=True)
-        latents, mask = self.continue_slots(prefix_ids, steps, guidance)
-        if snap and len(self.bank):
-            latents = self.snap(latents, mask, start)
-        if self.alignment == "tree":
-            logits, keys, output, root, *_ = self.grow(latents, mask)
-            logits = self.sort_tree(logits, keys, output & (root >= start))
-        else:
-            logits = self.decode(latents, mask)
-
-        token_ids = (
-            torch.multinomial(
-                F.softmax(logits / temperature, dim=-1).view(-1, logits.size(-1)), 1
-            )
-            .view(logits.shape[:2])
-            .tolist()
-            if temperature > 0
-            else logits.argmax(dim=-1).tolist()
+        _, written = self.write(
+            self.begin([self.chunk(self.trim(prefix)) for prefix in prefixes]),
+            steps,
+            guidance,
+            temperature,
+            snap,
         )
-
         self.train(was_training)
-        return [
-            self.collapse(ids)[0 if self.alignment == "tree" else len(prefix) :]
-            for prefix, ids in zip(kept, token_ids)
-        ]
+        return written
 
     @torch.no_grad()
     def search(
@@ -1712,7 +1978,9 @@ class Diffuser(nn.Module):
         steps: int = 24,
         guidance: float = 1.5,
     ) -> tuple[list, list, dict, list]:
-        texts = [list(prompt) for prompt in prompts]
+        texts = [self.trim(prompt) for prompt in prompts]
+        chunks = [self.chunk(text) for text in texts]
+        threads = self.split(self.begin(chunks))
         roots, depths = list(range(len(texts))), [0] * len(texts)
         children = [[] for _ in texts]
         judged = self.value(texts, head).tolist()
@@ -1721,22 +1989,21 @@ class Diffuser(nn.Module):
         def expand(nodes):
             if not (sources := [node for node in nodes for _ in range(branches)]):
                 return
-            grown = [
-                self.trim(texts[node]) + written
-                for node, written in zip(
-                    sources,
-                    self.generate(
-                        [texts[node] for node in sources],
-                        steps=steps,
-                        guidance=guidance,
-                    ),
-                )
-            ]
-            for node, text, value in zip(
-                sources, grown, self.value(grown, head).tolist()
+            thread, written = self.write(
+                self.join([threads[node] for node in sources]), steps, guidance
+            )
+            grown = [texts[node] + new for node, new in zip(sources, written)]
+            for node, text, new, row, value in zip(
+                sources,
+                grown,
+                written,
+                self.split(thread),
+                self.value(grown, head).tolist(),
             ):
                 children[node].append(len(texts))
                 texts.append(text)
+                chunks.append(chunks[node] + [new])
+                threads.append(row)
                 roots.append(roots[node])
                 depths.append(depths[node] + 1)
                 children.append([])
@@ -1786,7 +2053,6 @@ class Diffuser(nn.Module):
                     visits[node] += 1
                     totals[node] += judged[path[-1]]
 
-        keep = self.max_len // 2
         first = [child for root in range(len(prompts)) for child in children[root]]
         chosen = [
             max(children[root], key=visits.__getitem__) for root in range(len(prompts))
@@ -1803,16 +2069,9 @@ class Diffuser(nn.Module):
         ]
         return (
             [
-                (
-                    base[-keep:],
-                    *(
-                        base[-keep:] + texts[child][len(base) :]
-                        for child in (best, worst)
-                    ),
-                )
+                (chunks[node], chunks[best][-1], chunks[worst][-1])
                 for node, best, worst in ranked
                 if q(best) > q(worst)
-                for base in [self.trim(texts[node])]
             ],
             targets,
             {
@@ -1923,6 +2182,8 @@ def build_model(config, tokenizer) -> Diffuser:
         head_dim=config.head_dim,
         num_head_layers=config.num_head_blocks,
         prior_block=config.prior_block,
+        memory_slots=config.memory_slots,
+        prior_chunks=config.prior_chunks,
         num_value_layers=config.num_value_blocks,
         num_rank_layers=config.num_rank_blocks,
         value_windows=config.value_windows,

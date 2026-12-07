@@ -24,6 +24,8 @@ class Config:
     prior_dim: int = 384
     head_dim: int = 512
     prior_block: int = 4
+    memory_slots: int = 16
+    prior_chunks: int = 8
     latent_dim: int = 64
     max_len: int = 128
     max_concepts: int = 64
@@ -36,7 +38,7 @@ class Config:
     teacher_epochs: int = 8
     cluster_epochs: int = 4
     ae_epochs: int = 24
-    prior_epochs: int = 24
+    prior_epochs: int = 3
     warmup_steps: int = 500
     teacher_lr: float = 6e-4
     cluster_lr: float = 6e-4
