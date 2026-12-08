@@ -4,6 +4,7 @@ import re
 import string
 import sys
 
+import torch
 from datasets import load_dataset
 from tokenizers import Regex, Tokenizer, decoders
 from tokenizers.models import WordLevel
@@ -40,9 +41,9 @@ def words(text) -> list[str]:
 
 
 class Corpus:
-    def __init__(self, tokenizer, train_tokens, val_tokens, known_words, known_pairs):
+    def __init__(self, tokenizer, train_stream, val_stream, known_words, known_pairs):
         self.tokenizer = tokenizer
-        self.train_tokens, self.val_tokens = train_tokens, val_tokens
+        self.train_stream, self.val_stream = train_stream, val_stream
         self.known_words, self.known_pairs = known_words, known_pairs
 
     def decode_text(self, ids) -> str:
@@ -50,7 +51,7 @@ class Corpus:
             self.tokenizer.decode(ids, skip_special_tokens=False)
             .replace(self.tokenizer.unk_token, " ")
             .replace(self.tokenizer.pad_token, "")
-            .replace(self.tokenizer.eos_token, "")
+            .replace(self.tokenizer.eos_token, " ")
         )
 
     def word_rate(self, texts) -> float:
@@ -77,48 +78,14 @@ class Corpus:
         )
 
 
-PREFERENCES = {
-    "Anthropic/hh-rlhf": lambda row: tuple(
-        row[key].rsplit("\n\nAssistant:", 1)[-1].strip()
-        for key in ("chosen", "rejected")
-    ),
-    "stanfordnlp/SHP": lambda row: (
-        (row["human_ref_A"], row["human_ref_B"])[:: 1 if row["labels"] else -1]
-        if row["score_ratio"] >= 2
-        else None
-    ),
-}
-
-
-def load_preferences(config: Config, tokenizer) -> tuple[list, list]:
-    limit = config.value_windows * (config.max_len - 1)
-    extract = PREFERENCES[config.value_dataset]
-
-    def pairs(split, count):
-        texts = [
-            text[:limit]
-            for pair in map(
-                extract,
-                tqdm(
-                    load_dataset(config.value_dataset, split=split).shuffle(
-                        config.seed
-                    ),
-                    desc=f"Reading {split} preferences",
-                ),
-            )
-            if pair is not None
-            for text in pair
-        ]
-        tokens = tokenizer(texts, add_special_tokens=False)["input_ids"]
-        return [
-            (chosen, rejected)
-            for chosen, rejected in zip(tokens[::2], tokens[1::2])
-            if chosen and rejected and chosen != rejected
-        ][:count]
-
-    return pairs("train", config.value_examples), pairs(
-        "test", config.value_val_examples
-    )
+def encoder(tokenizer):
+    table = torch.full((0x110000,), tokenizer.unk_token_id, dtype=torch.uint8)
+    for char, index in tokenizer.get_vocab().items():
+        if len(char) == 1:
+            table[ord(char)] = index
+    return lambda text: table[
+        torch.frombuffer(bytearray(text.encode("utf-32-le")), dtype=torch.int32).long()
+    ]
 
 
 def load_corpus(config: Config) -> Corpus:
@@ -134,11 +101,10 @@ def load_corpus(config: Config) -> Corpus:
     ]
 
     tokenizer = build_tokenizer()
-    all_tokens = [
-        tokenizer.encode(text, add_special_tokens=False)
-        for text in tqdm(texts, desc="Tokenizing")
-    ]
-    split = int((1 - config.val_fraction) * len(all_tokens))
+    encode, eos = encoder(tokenizer), torch.tensor(
+        [tokenizer.eos_token_id], dtype=torch.uint8
+    )
+    split = int((1 - config.val_fraction) * len(texts))
     known_words = {
         word
         for word, count in collections.Counter(
@@ -149,8 +115,16 @@ def load_corpus(config: Config) -> Corpus:
 
     return Corpus(
         tokenizer,
-        all_tokens[:split],
-        all_tokens[split:],
+        *(
+            torch.cat(
+                [
+                    part
+                    for text in tqdm(rows, desc=f"Tokenizing {name}")
+                    for part in (encode(text), eos)
+                ]
+            )
+            for name, rows in (("train", texts[:split]), ("val", texts[split:]))
+        ),
         known_words,
         {
             (sys.intern(left), sys.intern(right))
