@@ -1,3 +1,11 @@
+import argparse
+import dataclasses
+import datetime
+import hashlib
+import importlib.metadata
+import json
+import pathlib
+import shutil
 from dataclasses import dataclass
 
 import torch
@@ -96,12 +104,12 @@ class Config:
     search_pairs: int = 64
     value_sync: int = 25
 
-    teacher_checkpoint: str = "teacher.pt"
-    cluster_checkpoint: str = "clusters.pt"
-    ae_checkpoint: str = "ae.pt"
-    prior_checkpoint: str = "prior.pt"
-    value_checkpoint: str = "value.pt"
-    rank_checkpoint: str = "rank.pt"
+    teacher_checkpoint: str = "teacher.safetensors"
+    cluster_checkpoint: str = "clusters.safetensors"
+    ae_checkpoint: str = "ae.safetensors"
+    prior_checkpoint: str = "prior.safetensors"
+    value_checkpoint: str = "value.safetensors"
+    rank_checkpoint: str = "rank.safetensors"
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
     autocast_dtype: torch.dtype = torch.bfloat16
 
@@ -116,3 +124,58 @@ class Config:
     @property
     def use_amp(self) -> bool:
         return self.device == "cuda"
+
+
+FLAG_TYPES = {
+    bool: lambda text: bool(int(text)),
+    torch.dtype: lambda text: getattr(torch, text),
+}
+
+
+def parse_config(argv: list[str]) -> Config:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    for field in dataclasses.fields(Config):
+        items = getattr(field.type, "__args__", ())
+        kind = items[0] if items else field.type
+        parser.add_argument(
+            f"--{field.name}",
+            type=FLAG_TYPES.get(kind, kind),
+            nargs=len(items) or None,
+            default=argparse.SUPPRESS,
+        )
+    return Config(
+        **{
+            name: tuple(value) if isinstance(value, list) else value
+            for name, value in vars(parser.parse_args(argv)).items()
+        }
+    )
+
+
+def record(config: Config, argv: list[str]):
+    sources = sorted(pathlib.Path(__file__).parent.glob("*.py"))
+    digest = hashlib.sha256(
+        b"".join(path.name.encode() + path.read_bytes() for path in sources)
+    ).hexdigest()[:12]
+    snapshot = pathlib.Path("source", digest)
+    snapshot.mkdir(parents=True, exist_ok=True)
+    for path in sources:
+        shutil.copy(path, snapshot)
+    with open("config.jsonl", "a", encoding="utf-8") as file:
+        file.write(
+            json.dumps(
+                {
+                    "time": datetime.datetime.now(datetime.timezone.utc).isoformat(
+                        timespec="seconds"
+                    ),
+                    "argv": argv,
+                    "source": digest,
+                    "versions": {
+                        name: importlib.metadata.version(name)
+                        for name in ("torch", "datasets", "transformers", "tokenizers")
+                    },
+                    "config": dataclasses.asdict(config),
+                },
+                default=str,
+            )
+            + "\n"
+        )

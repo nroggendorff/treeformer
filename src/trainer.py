@@ -6,6 +6,7 @@ import random
 
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_model, save_file, save_model
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from tqdm import tqdm
@@ -599,10 +600,10 @@ class Trainer:
                 f"loading {self.config.teacher_checkpoint} "
                 "(delete it to retrain the teacher)"
             )
-            self.teacher.load_state_dict(
-                torch.load(
-                    self.config.teacher_checkpoint, map_location=self.config.device
-                )
+            load_model(
+                self.teacher,
+                self.config.teacher_checkpoint,
+                device=self.config.device,
             )
         else:
             self.run_phase(
@@ -612,7 +613,7 @@ class Trainer:
                 self.teacher_steps,
                 self.config.teacher_lr,
             )
-            torch.save(self.teacher.state_dict(), self.config.teacher_checkpoint)
+            save_model(self.teacher, self.config.teacher_checkpoint)
 
         self.teacher.fit_threshold(
             (
@@ -633,11 +634,9 @@ class Trainer:
         if not os.path.exists(path):
             return False
         print(f"loading {path} (delete it to {redo})")
-        missing = set(
-            self.model.load_state_dict(
-                torch.load(path, map_location=self.config.device), strict=False
-            ).missing_keys
-        )
+        missing = load_model(self.model, path, strict=False, device=self.config.device)[
+            0
+        ]
         selected = (
             {id(p) for p in self.model.phase_parameters(phase)} if phase else set()
         )
@@ -651,9 +650,9 @@ class Trainer:
 
     def save_phase(self, phase, path):
         selected = {id(p) for p in self.model.phase_parameters(phase)}
-        torch.save(
+        save_file(
             {
-                name: p.detach()
+                name: p.detach().contiguous()
                 for name, p in self.model.named_parameters()
                 if id(p) in selected
             },
@@ -702,7 +701,7 @@ class Trainer:
             self.model.fit_latent_stats(
                 self.corpus.train_tokens, self.config.batch_size
             )
-            torch.save(self.model.state_dict(), self.config.ae_checkpoint)
+            save_model(self.model, self.config.ae_checkpoint)
         self.model.fit_bank(
             self.corpus.train_tokens, self.config.batch_size, self.config.bank_windows
         )
