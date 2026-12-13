@@ -161,7 +161,7 @@ class Trainer:
         for name, model, path in (
             ("baseline", self.baseline, self.config.baseline_checkpoint),
             ("concept", self.model, self.config.checkpoint),
-        ):
+        )[not self.config.baseline :]:
             print(f"{name} parameters: {sum(p.numel() for p in model.parameters()):,}")
             self.curves[name] = self.run_phase(name, model, path)
         with open(self.config.curves, "w", encoding="utf-8") as file:
@@ -200,18 +200,26 @@ class Trainer:
                 f"  acc {final['acc']:.4f}"
             )
 
+        paired = len(self.curves) == 2
         print("loss curves (val nll):")
-        print("   step  baseline   concept       gap")
-        for base, concept in zip(self.curves["baseline"], self.curves["concept"]):
+        print(
+            "   step"
+            + "".join(f"{name:>10s}" for name in self.curves)
+            + ("       gap" if paired else "")
+        )
+        for points in zip(*self.curves.values()):
+            losses = [point["val"]["nll"] for point in points]
             print(
-                f"  {base['step']:5d}  {base['val']['nll']:8.4f}  {concept['val']['nll']:8.4f}"
-                f"  {concept['val']['nll'] - base['val']['nll']:+8.4f}"
+                f"  {points[0]['step']:5d}"
+                + "".join(f"  {loss:8.4f}" for loss in losses)
+                + (f"  {losses[1] - losses[0]:+8.4f}" if paired else "")
             )
 
         torch.manual_seed(self.config.seed)
         samples = {
             name: self.generations(model)
             for name, model in (("baseline", self.baseline), ("concept", self.model))
+            if name in self.curves
         }
         print(
             f"generation ({self.config.sample_len} chars after a {self.config.prompt_len}-char prompt):"

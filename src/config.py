@@ -15,6 +15,7 @@ import torch
 class Config:
     dataset: str = "nroggendorff/picorpus"
     num_examples: int = 80000
+    extra_examples: int = 0
     val_fraction: float = 0.05
     vocabulary_examples: int = 20000
     minimum_word_count: int = 5
@@ -47,6 +48,7 @@ class Config:
     samples: int = 256
     temperature: float = 0.8
 
+    baseline: bool = True
     baseline_checkpoint: str = "baseline.safetensors"
     checkpoint: str = "concept.safetensors"
     curves: str = "curves.json"

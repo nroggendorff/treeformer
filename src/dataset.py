@@ -1,4 +1,5 @@
 import collections
+import itertools
 import random
 import re
 import string
@@ -88,22 +89,31 @@ def encoder(tokenizer):
     ]
 
 
+def concatenate(texts, encode, eos: int) -> torch.Tensor:
+    buffer = bytearray()
+    for text in texts:
+        buffer.extend(encode(text).numpy())
+        buffer.append(eos)
+    return torch.frombuffer(buffer, dtype=torch.uint8)
+
+
 def load_corpus(config: Config) -> Corpus:
+    stream = iter(
+        load_dataset(config.dataset, split="train", streaming=True).take(
+            config.num_examples + config.extra_examples
+        )
+    )
     texts = [
         item["text"]
         for item in tqdm(
-            load_dataset(config.dataset, split="train", streaming=True).take(
-                config.num_examples
-            ),
+            itertools.islice(stream, config.num_examples),
             total=config.num_examples,
             desc="Downloading",
         )
     ]
 
     tokenizer = build_tokenizer()
-    encode, eos = encoder(tokenizer), torch.tensor(
-        [tokenizer.eos_token_id], dtype=torch.uint8
-    )
+    encode = encoder(tokenizer)
     split = int((1 - config.val_fraction) * len(texts))
     known_words = {
         word
@@ -116,14 +126,19 @@ def load_corpus(config: Config) -> Corpus:
     return Corpus(
         tokenizer,
         *(
-            torch.cat(
-                [
-                    part
-                    for text in tqdm(rows, desc=f"Tokenizing {name}")
-                    for part in (encode(text), eos)
-                ]
+            concatenate(
+                tqdm(rows, total=total, desc=f"Tokenizing {name}"),
+                encode,
+                tokenizer.eos_token_id,
             )
-            for name, rows in (("train", texts[:split]), ("val", texts[split:]))
+            for name, rows, total in (
+                (
+                    "train",
+                    itertools.chain(texts[:split], (item["text"] for item in stream)),
+                    split + config.extra_examples,
+                ),
+                ("val", texts[split:], len(texts) - split),
+            )
         ),
         known_words,
         {
