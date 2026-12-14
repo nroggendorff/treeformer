@@ -26,6 +26,7 @@ class Config:
     num_trunk_blocks: int = 8
     num_decoder_blocks: int = 2
     decoder_dim: int = 256
+    refine_blocks: int = 0
     char_dim: int = 32
     concept_len: int = 12
     max_len: int = 128

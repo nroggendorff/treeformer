@@ -45,6 +45,11 @@ def rope_tables(seq_len, head_dim, device, dtype):
     return _rope_cache[key]
 
 
+def rope(seq_len, head_dim, x, positions=None):
+    cos, sin = rope_tables(seq_len, head_dim, x.device, x.dtype)
+    return (cos, sin) if positions is None else (cos[positions], sin[positions])
+
+
 def rotate(x, cos, sin):
     left, right = x.chunk(2, -1)
     return torch.cat([left * cos - right * sin, left * sin + right * cos], dim=-1)
@@ -63,9 +68,10 @@ class ValueFreeAttention(nn.Module):
         self,
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, dim = x.shape
-        cos, sin = rope_tables(seq_len, self.head_dim, x.device, x.dtype)
+        cos, sin = rope(seq_len, self.head_dim, x, positions)
         q, k, v = (
             rotate(
                 t.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(
@@ -99,9 +105,10 @@ class StandardAttention(nn.Module):
         self,
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, seq_len, dim = x.shape
-        cos, sin = rope_tables(seq_len, self.head_dim, x.device, x.dtype)
+        cos, sin = rope(seq_len, self.head_dim, x, positions)
         q, k, v = (
             self.qkv(x)
             .reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim)
@@ -162,8 +169,9 @@ class TransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x), attn_mask)
+        x = x + self.attn(self.ln1(x), attn_mask, positions)
         return x + self.mlp(self.ln2(x))
 
 
@@ -251,10 +259,12 @@ class ConceptLM(nn.Module):
         char_dim: int,
         pad_id: int,
         boundary_ids: tuple[int, ...],
+        refine_blocks: int = 0,
         value_free: bool = False,
     ):
         super().__init__()
         self.vocab_size, self.concept_len, self.pad_id = vocab_size, concept_len, pad_id
+        self.refine_blocks = refine_blocks
         self.boundary_ids = set(boundary_ids)
         self.register_buffer(
             "boundary",
@@ -289,6 +299,8 @@ class ConceptLM(nn.Module):
         self.draft_out = nn.Sequential(
             nn.GELU(), nn.LayerNorm(decoder_dim), nn.Linear(decoder_dim, vocab_size)
         )
+        if refine_blocks:
+            self.first_embed = nn.Embedding(vocab_size, dim)
 
     def bounds(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, ...]:
         starts = F.pad(self.boundary[input_ids[:, :-1]], (1, 0), value=True)
@@ -311,7 +323,9 @@ class ConceptLM(nn.Module):
             for start in range(begin, end, self.concept_len)
         ]
 
-    def trunk(self, concepts: torch.Tensor, valid: torch.Tensor | None = None):
+    def stem(
+        self, concepts: torch.Tensor, valid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.concept_in((self.char_embed(concepts) + self.char_pos).flatten(-2))
         mask = causal_mask(x.shape[1], x.device)
         mask = (
@@ -322,9 +336,71 @@ class ConceptLM(nn.Module):
                 | torch.eye(len(mask), dtype=torch.bool, device=x.device)
             )[:, None]
         )
-        for block in self.blocks:
+        for block in self.blocks[: len(self.blocks) - self.refine_blocks]:
             x = block(x, mask)
-        return self.norm(x)
+        return x, mask
+
+    def top(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor,
+        first: torch.Tensor | None = None,
+        at: torch.Tensor | None = None,
+    ):
+        blocks = self.blocks[len(self.blocks) - self.refine_blocks :]
+        if first is None:
+            for block in blocks:
+                x = block(x, mask)
+            return self.norm(x)
+        count, extra = x.shape[1], len(at)
+        x = torch.cat([x, x[:, at] + self.first_embed(first)], dim=1)
+        mask = torch.cat(
+            [
+                torch.cat([mask, mask.new_zeros(*mask.shape[:-1], extra)], dim=-1),
+                torch.cat(
+                    [
+                        mask[..., at, :],
+                        torch.eye(extra, dtype=torch.bool, device=x.device).expand(
+                            *mask.shape[:-2], extra, extra
+                        ),
+                    ],
+                    dim=-1,
+                ),
+            ],
+            dim=-2,
+        )
+        positions = torch.cat([torch.arange(count, device=x.device), at])
+        for block in blocks:
+            x = block(x, mask, positions)
+        return self.norm(x).split([count, extra], dim=1)
+
+    def trunk(
+        self,
+        concepts: torch.Tensor,
+        valid: torch.Tensor | None = None,
+        first: torch.Tensor | None = None,
+    ):
+        x, mask = self.stem(concepts, valid)
+        return self.top(
+            x,
+            mask,
+            first,
+            None if first is None else torch.arange(x.shape[1], device=x.device),
+        )
+
+    def conditions(
+        self, h: torch.Tensor, g: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if g is None:
+            return self.condition(h).unflatten(-1, (self.concept_len + 1, -1))
+        size = self.condition.out_features // (self.concept_len + 1)
+        return torch.cat(
+            [
+                F.linear(h, self.condition.weight[:size], self.condition.bias[:size]),
+                F.linear(g, self.condition.weight[size:], self.condition.bias[size:]),
+            ],
+            dim=-1,
+        ).unflatten(-1, (self.concept_len + 1, -1))
 
     def decode(self, slots: torch.Tensor, cond: torch.Tensor, mask: torch.Tensor):
         x = self.slot_embed(slots) + cond
@@ -339,10 +415,17 @@ class ConceptLM(nn.Module):
         batch, length = input_ids.shape
         starts, index, offset = self.bounds(input_ids)
         count = int(index.max()) + 1
-        h = self.trunk(
+        concepts = (
             input_ids.new_full((batch, count * self.concept_len), self.pad_id)
             .scatter(1, index * self.concept_len + offset, input_ids)
             .view(batch, count, self.concept_len)
+        )
+        h, g = (
+            self.trunk(
+                concepts, first=F.pad(concepts[:, 1:, 0], (0, 1), value=self.pad_id)
+            )
+            if self.refine_blocks
+            else (self.trunk(concepts),) * 2
         )
         width = length - 2 + count
         rows = torch.arange(batch, device=input_ids.device).unsqueeze(1)
@@ -369,7 +452,7 @@ class ConceptLM(nn.Module):
         scored = live & (
             torch.arange(width, device=input_ids.device) != char_slot[:, -1:]
         )
-        cond = self.condition(h).view(batch, count, self.concept_len + 1, -1)[
+        cond = self.conditions(h, g if self.refine_blocks else None)[
             rows, (owner - 1).clamp_min(0), place
         ]
         mask = (
@@ -402,10 +485,21 @@ class ConceptLM(nn.Module):
         }
 
     @torch.no_grad()
-    def spell(self, h: torch.Tensor, temperature: float) -> tuple[list, torch.Tensor]:
+    def spell(
+        self, h: torch.Tensor, temperature: float, refine=None
+    ) -> tuple[list, torch.Tensor]:
         width = self.concept_len + 1
-        cond = self.condition(h).view(len(h), width, -1)
+        cond = self.conditions(h)
         noise = gumbel((len(h), width, self.vocab_size), h.device, temperature)
+        if refine is not None:
+            logits = self.decode(
+                torch.full((len(h), 1), self.vocab_size, device=h.device),
+                cond[:, :1],
+                causal_mask(1, h.device),
+            )[:, 0].float()
+            logits[:, self.pad_id] = -math.inf
+            first = sample(logits, noise[:, 0], temperature)
+            cond = self.conditions(h, refine(first))
         guess = torch.cat(
             [
                 torch.full((len(h), 1), self.vocab_size, device=h.device),
@@ -420,6 +514,8 @@ class ConceptLM(nn.Module):
             logits[:, 0, self.pad_id] = -math.inf
             choice = sample(logits, noise, temperature)
             choice[:, -1] = self.pad_id
+            if refine is not None:
+                choice[:, 0] = first
             end = torch.where(choice == self.pad_id, slots, width).amin(
                 dim=1, keepdim=True
             )
@@ -451,8 +547,16 @@ class ConceptLM(nn.Module):
             valid = torch.arange(count, device=prompts.device) >= torch.tensor(
                 [count - len(row) for row in rows], device=prompts.device
             ).unsqueeze(1)
+            x, mask = self.stem(concepts_ids, valid)
+            last = torch.arange(count - 1, count, device=prompts.device)
             spelled, used = self.spell(
-                self.trunk(concepts_ids, valid)[:, -1], temperature
+                self.top(x, mask)[:, -1],
+                temperature,
+                (
+                    (lambda first: self.top(x, mask, first[:, None], last)[1][:, 0])
+                    if self.refine_blocks
+                    else None
+                ),
             )
             for row, text, new, n in zip(rows, written, spelled, used.tolist()):
                 if len(text) < length:
@@ -501,5 +605,6 @@ def build_model(config, tokenizer) -> ConceptLM:
                 - {tokenizer.pad_token_id}
             )
         ),
+        refine_blocks=config.refine_blocks,
         value_free=config.value_free,
     ).to(config.device)
